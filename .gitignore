@@ -1,0 +1,26 @@
+# Dependencies & build caches
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets & environment files (NEVER commit API keys or tokens)
+.env
+.env.*
+*.pem
+*.key
+
+# Personal photos, datasets, project backups & trained weights
+input_photos/
+outputs/
+*.persona.json
+*.safetensors
+*.ckpt
+*.pth
+*.zip
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,14 @@
+{
+  "name": "krea2-persona-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Character dataset studio for Krea 2 LoRA training and ComfyUI workflows",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "jszip": "^3.10.1"
+  }
+}

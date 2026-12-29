@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Persona Studio — Krea 2 人物建角與 LoRA 素材工坊</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">K2</div>
+      <div>
+        <h1 class="brand-title">Persona Studio</h1>
+        <p class="brand-sub">Krea 2 鎖臉人物建角 · 多視角訓練組圖 · 一鍵封裝訓練包</p>
+      </div>
+    </div>
+    <div class="topbar-metrics">
+      <div id="autosaveBadge" class="autosave-pill" title="基準臉、已生成照片與設定會自動儲存在此瀏覽器本機，下次重開自動還原（API Key 除外）">
+        <span class="autosave-dot" aria-hidden="true"></span>
+        <span id="autosaveText">自動存檔待命</span>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label">已核准素材</span>
+        <strong id="approvedCountMetric">0 / 16</strong>
+      </div>
+      <div class="metric-pill">
+        <span class="metric-label">預估生成費</span>
+        <strong id="costEstimateMetric">~$0.54</strong>
+      </div>
+      <button id="exportPackBtn" class="btn btn-primary" disabled>
+        <span>📦 匯出訓練包 (ZIP)</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Studio Control Rail -->
+    <aside class="control-rail">
+      <!-- 1. API Key & Model -->
+      <section class="panel">
+        <div class="panel-header">
+          <span class="step-badge">01</span>
+          <h2>生圖金鑰與畫質</h2>
+        </div>
+        <div class="field">
+          <label for="apiKeyInput">Gemini API Key（僅暫存於本機分頁，絕不上傳儲存）</label>
+          <div class="input-with-action">
+            <input id="apiKeyInput" type="password" placeholder="貼上 AIza... 付費層 API Key" autocomplete="off" />
+            <button id="toggleKeyBtn" type="button" class="btn btn-ghost btn-sm">顯示</button>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="modelSelect">生圖模型</label>
+            <select id="modelSelect">
+              <option value="gemini-nano-banana-3" selected>Nano Banana 3（最新・推薦）</option>
+              <option value="gemini-nano-banana-2.1">Nano Banana 2.1</option>
+              <option value="gemini-3-pro-image">Nano Banana Pro</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="sizeSelect">解析度</label>
+            <select id="sizeSelect">
+              <option value="1K" selected>1K（~$0.034/張）</option>
+              <option value="2K">2K（~$0.050/張）</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ratioSelect">構圖比例</label>
+            <select id="ratioSelect">
+              <option value="1:1" selected>1:1 正方形（訓練最穩）</option>
+              <option value="3:4">3:4 人像直式</option>
+              <option value="4:3">4:3 橫式</option>
+            </select>
+          </div>
+          <div class="field align-end">
+            <button id="testApiBtn" type="button" class="btn btn-secondary btn-full">測試金鑰連線</button>
+          </div>
+        </div>
+        <p id="apiStatusText" class="status-note" aria-live="polite"></p>
+      </section>
+
+      <!-- 2. Anchor Face Setup -->
+      <section class="panel">
+        <div class="panel-header">
+          <span class="step-badge">02</span>
+          <h2>建立基準定妝臉（鎖臉核心）</h2>
+        </div>
+        <div class="anchor-stage">
+          <div id="anchorDropzone" class="anchor-preview empty" title="點擊或拖曳照片上傳">
+            <img id="anchorImg" alt="基準定妝臉預覽" class="hidden" />
+            <span id="anchorResBadge" class="res-badge hidden"></span>
+            <div id="anchorPlaceholder" class="anchor-placeholder">
+              <span class="anchor-icon">◎</span>
+              <p>拖曳 1 張真人清晰正臉照<br />或下方用文字生成基準臉</p>
+            </div>
+          </div>
+          <input id="anchorFileInput" type="file" accept="image/*" class="hidden" />
+          <div class="anchor-actions">
+            <button id="uploadAnchorBtn" type="button" class="btn btn-secondary btn-sm">上傳原圖</button>
+            <button id="frontalizeAnchorBtn" type="button" class="btn btn-accent btn-sm" disabled title="將側臉、遠景、雜亂背景或偏暗的原圖，轉換為正面平視、乾淨柔光的 1:1 2K 標準底圖">🎯 轉正臉底圖</button>
+            <button id="enhanceAnchorBtn" type="button" class="btn btn-secondary btn-sm" disabled title="保持原本構圖角度，僅高保真修復並放大至 2K">🔍 2K 修復</button>
+            <button id="clearAnchorBtn" type="button" class="btn btn-ghost btn-sm" disabled>清除</button>
+            <label class="checkbox-inline" title="將基準臉一併收入最終訓練集">
+              <input id="includeAnchorCheck" type="checkbox" checked />
+              <span>納入訓練集</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="characterPromptInput">人物外觀設定（若從零創角，請描述年齡、髮型、氣質與自然膚質）</label>
+          <textarea id="characterPromptInput" rows="4">A 25-year-old Taiwanese woman with natural soft features, shoulder-length dark brown hair, warm expressive eyes, subtle freckles, authentic realistic skin texture, candid natural photography look</textarea>
+        </div>
+
+        <button id="genAnchorBtn" type="button" class="btn btn-accent btn-full">
+          ✨ 生成基準定妝臉（不滿意可重抽）
+        </button>
+      </section>
+
+      <!-- 3. LoRA Training Metadata -->
+      <section class="panel">
+        <div class="panel-header">
+          <span class="step-badge">03</span>
+          <h2>Krea 2 訓練參數（自動寫入 Colab 腳本）</h2>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="projectNameInput">專案名稱</label>
+            <input id="projectNameInput" type="text" value="my_krea2_portrait_v1" />
+          </div>
+          <div class="field">
+            <label for="triggerWordInput">專屬觸發詞</label>
+            <input id="triggerWordInput" type="text" value="k2char" />
+          </div>
+        </div>
+        <div class="field-row three-col">
+          <div class="field">
+            <label for="subjectSelect">主體類型</label>
+            <select id="subjectSelect">
+              <option value="woman" selected>woman</option>
+              <option value="man">man</option>
+              <option value="person">person</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="stepsInput">訓練步數</label>
+            <input id="stepsInput" type="number" value="1500" min="500" max="4000" step="250" />
+          </div>
+          <div class="field">
+            <label for="rankSelect">LoRA Rank</label>
+            <select id="rankSelect">
+              <option value="16">16</option>
+              <option value="32" selected>32（推薦）</option>
+              <option value="64">64</option>
+            </select>
+          </div>
+        </div>
+        <p class="status-note">💡 匯出後的 Colab 腳本亦內建「免費 Real-ESRGAN 自動放大」，訓練前會自動拯救短邊低於 1024px 的小圖。</p>
+      </section>
+
+      <!-- 4. Local Auto-Save & Project Snapshot -->
+      <section class="panel">
+        <div class="panel-header">
+          <span class="step-badge">04</span>
+          <h2>進度自動存檔與專案管理</h2>
+        </div>
+        <p class="status-note">💾 每生成一張照片或修改設定都會自動保存在本機瀏覽器，關閉分頁下次重開會自動還原（金鑰除外，重開再貼上即可接續）。</p>
+        <div class="project-actions">
+          <button id="saveProjectFileBtn" type="button" class="btn btn-secondary btn-sm" title="將目前基準臉、已生成照片與提示詞打包存成 .persona.json 備份檔">💾 備份進度檔</button>
+          <button id="loadProjectFileBtn" type="button" class="btn btn-secondary btn-sm" title="匯入之前備份的 .persona.json 繼續製作">📂 載入進度檔</button>
+          <input id="loadProjectFileInput" type="file" accept=".json,.persona.json,application/json" class="hidden" />
+          <button id="resetWorkspaceBtn" type="button" class="btn btn-ghost btn-sm" title="清空目前暫存進度並開始製作新角色">🗑️ 開新角色</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right Light-Table Curation Grid -->
+    <section class="lighttable">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <div class="filter-tabs" role="tablist" aria-label="鏡頭分類篩選">
+            <button class="tab active" data-filter="all" type="button">全部 <span id="countAll">16</span></button>
+            <button class="tab" data-filter="closeup" type="button">特寫 <span id="countCloseup">7</span></button>
+            <button class="tab" data-filter="halfbody" type="button">半身 <span id="countHalfbody">5</span></button>
+            <button class="tab" data-filter="fullbody" type="button">全身 <span id="countFullbody">4</span></button>
+            <button class="tab" data-filter="approved" type="button">已核准 <span id="countApproved">0</span></button>
+          </div>
+        </div>
+        <div class="toolbar-right">
+          <button id="addExtraPhotosBtn" type="button" class="btn btn-secondary btn-sm">＋ 匯入本機照片</button>
+          <input id="extraPhotosInput" type="file" accept="image/*" multiple class="hidden" />
+          <button id="addShotBtn" type="button" class="btn btn-ghost btn-sm">＋ 自訂鏡頭</button>
+          <button id="stopBatchBtn" type="button" class="btn btn-danger btn-sm hidden">⏹ 停止生成</button>
+          <button id="runBatchBtn" type="button" class="btn btn-primary">🚀 一鍵批次生成全部鏡頭</button>
+        </div>
+      </div>
+
+      <div id="batchProgressWrap" class="progress-banner hidden" aria-live="polite">
+        <div class="progress-info">
+          <span id="batchProgressText">準備開始生成...</span>
+          <span id="batchProgressCount" class="mono">0 / 16</span>
+        </div>
+        <div class="progress-track">
+          <div id="batchProgressBar" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div id="toastBanner" class="toast hidden" role="alert"></div>
+
+      <div id="shotsGrid" class="shots-grid"></div>
+    </section>
+  </main>
+
+  <!-- Lightbox Modal -->
+  <div id="lightboxModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="圖片放大檢視">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <button id="closeModalBtn" type="button" class="modal-close" aria-label="關閉">✕</button>
+      <img id="modalImg" alt="放大預覽圖" />
+      <div class="modal-meta">
+        <h3 id="modalTitle"></h3>
+        <p id="modalPrompt"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Before / After Compare Modal (Supports both 2K Enhance and Frontalize Base Anchor) -->
+  <div id="compareModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="轉換與修復前後對比">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card compare-card">
+      <div class="compare-header">
+        <div>
+          <h3 id="compareTitle">2K 高清修復前後對比</h3>
+          <p id="compareSubtitle" class="compare-sub">請仔細確認右側修復後的五官、眼型與輪廓是否仍像本人，滿意再點擊套用。</p>
+        </div>
+        <button id="closeCompareBtn" type="button" class="modal-close static-close" aria-label="關閉">✕</button>
+      </div>
+      <div class="compare-body">
+        <div class="compare-pane">
+          <div class="compare-pane-bar">
+            <span>原始圖片 (Before)</span>
+            <span id="compareBeforeDim" class="mono"></span>
+          </div>
+          <div class="compare-img-wrap">
+            <img id="compareBeforeImg" alt="處理前原圖" />
+          </div>
+        </div>
+        <div class="compare-pane">
+          <div class="compare-pane-bar">
+            <span id="compareAfterLabel">2K 高清修復 (After)</span>
+            <span id="compareAfterDim" class="mono"></span>
+          </div>
+          <div class="compare-img-wrap">
+            <div id="compareSpinner" class="shot-placeholder hidden">
+              <div class="spinner"></div>
+              <span id="compareSpinnerText">正在執行高保真 2K 細節還原...</span>
+            </div>
+            <img id="compareAfterImg" alt="處理後結果圖" class="hidden" />
+          </div>
+        </div>
+      </div>
+      <div class="compare-footer">
+        <button id="compareKeepOrigBtn" type="button" class="btn btn-ghost">保留原圖</button>
+        <div class="compare-footer-right">
+          <button id="compareRetryBtn" type="button" class="btn btn-secondary">↻ 重新處理一次</button>
+          <button id="compareApplyBtn" type="button" class="btn btn-primary" disabled>✓ 確認五官無誤・套用結果</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+# Persona Studio — Krea 2 人物建角與自動化 LoRA 訓練管線
+
+端到端自動化 **Krea 2 真實人物 LoRA** 工作流：整合網頁建角工坊（**Persona Studio**）、模組化 Python 訓練與驗收引擎（**`pipeline/`**）、極簡 Google Colab 執行器（**`notebooks/Krea2_Runner.ipynb`**），以及 ComfyUI 8 步極速出圖工作流。
+
+- **線上前端（Persona Studio）**：https://krea2-persona-studio.cloud.run
+
+---
+
+## 專案架構（已模組化）
+
+```text
+krea2-persona-studio/
+├── server.js                      # 精簡 Express 啟動入口（支援 Cloud Run --no-build 部署）
+├── src/
+│   ├── services/
+│   │   ├── gemini.js              # 共用 Gemini 生圖／2K 高清修復／標準正臉底圖轉換服務
+│   │   └── packBuilder.js         # 封裝訓練包 ZIP（照片 + config.json + pipeline/ + Runner + ComfyUI）
+│   └── routes/
+│       ├── imageRoutes.js         # /api/generate-image, /api/enhance-image, /api/frontalize-anchor
+│       └── packRoutes.js          # /api/export-pack
+├── public/                        # Persona Studio 前端介面（IndexedDB 自動存檔 + .persona.json 備份）
+├── pipeline/                      # 獨立 Python 訓練與驗收引擎（可跨 Colab / 本機 / 雲端 GPU 執行）
+│   ├── config.py                  # PipelineConfig 與 config.json 載入／GPU 顯存偵測
+│   ├── deps.py                    # 自動安裝 ostris/ai-toolkit、Diffusers、spandrel、InsightFace
+│   ├── autogen.py                 # Stage 0（選用）：Nano Banana 3 鎖臉自動建角
+│   ├── preprocess.py              # Stage 1：EXIF 校正 ＋ 免費 Real-ESRGAN (spandrel) 低畫質放大
+│   ├── caption.py                 # Stage 2：Qwen3-VL-4B-Instruct 鎖臉打標
+│   ├── train_krea2.py             # Stage 3：ostris/ai-toolkit Krea-2-Raw LoRA 訓練與權重檢查
+│   ├── evaluate.py                # Stage 4：Krea-2-Turbo 8 步驗收 ＋ InsightFace 自動相似度挑冠軍
+│   └── cli.py                     # 統一命令列入口（支援 --stages 單獨重跑任一階段）
+├── notebooks/
+│   └── Krea2_Runner.ipynb         # 極簡 4-Cell Colab 執行器（自動拉取最新 pipeline/）
+└── workflows/
+    └── ComfyUI_Krea2_Turbo_LoRA_Workflow.json
+```
+
+---
+
+## 快速開始
+
+### 1. 準備人物訓練素材（Persona Studio）
+1. 打開 https://krea2-persona-studio.cloud.run 並填入你的 Gemini API Key（僅暫存於瀏覽器分頁，絕不寫入伺服器或本機硬碟）。
+2. 上傳 1 張原圖：
+   - 若不是正面照或背景雜亂，點 **「🎯 轉正臉底圖」** 轉為標準 1:1 2K 正臉基準圖；
+   - 若解析度較低，點 **「🔍 2K 修復」** 進行前後對比保真還原。
+3. 點擊 **「🚀 一鍵批次生成全部鏡頭」**（支援本機 IndexedDB 自動存檔與斷點續生）。
+4. 挑選核准照片後點右上角 **「📦 匯出訓練包 (ZIP)」**。
+
+### 2. Google Colab 自動訓練與自動挑冠軍
+1. 將 ZIP 內的 `input_photos/` 上傳到 Google Drive：`MyDrive/Krea2_AutoPipeline/input_photos/`。
+2. 在 Google Colab 開啟 ZIP 裡的 `*_Colab_Runner.ipynb`（或直接從本 Repo 開啟 `notebooks/Krea2_Runner.ipynb`）。
+3. 於 Colab 左側「密鑰 (Secrets)」填入 `HF_TOKEN`（需先於 Hugging Face 同意 `krea/Krea-2-Raw` 與 `krea/Krea-2-Turbo` 條款）。
+4. 切換至 A100 或 L4 GPU → **執行階段 → 全部執行**。
+   - 若想只重跑特定階段，在表單的 `RUN_STAGES` 改為 `preprocess`、`caption`、`train` 或 `eval` 即可。
+
+### 3. ComfyUI 8 步極速出圖
+1. 從 Google Drive 的 `outputs/<PROJECT_NAME>/BEST_LORA/` 下載冠軍檔 `<PROJECT_NAME>_BEST.safetensors`，放入 ComfyUI 的 `models/loras/`。
+2. 將 ZIP 內的 `*_ComfyUI_Krea2_Turbo.json` 拖進 ComfyUI 畫布即可直接出圖。
+
+---
+
+## 本機開發
+
+```bash
+npm install
+npm start
+# 開啟 http://localhost:8080
+```
+
+### 命令列測試 Python 訓練引擎
+
+```bash
+python3 -m pipeline.cli show-config
+python3 -m pipeline.cli run --config config.json --stages preprocess,caption
+```
