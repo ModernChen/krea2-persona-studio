@@ -666,7 +666,12 @@ def launch_gradio_studio(
     }
     launch_params = inspect.signature(demo.launch).parameters
     if enable_mcp and "mcp_server" in launch_params:
-        launch_kwargs["mcp_server"] = True
+        import importlib.util
+
+        if importlib.util.find_spec("mcp") is not None:
+            launch_kwargs["mcp_server"] = True
+        else:
+            print("ℹ️ 尚未安裝 `gradio[mcp]`，已自動略過 MCP Server（手動網頁與 Drive AI 代操通道完全正常）。", flush=True)
     if "css" in launch_params and "css" not in inspect.signature(gr.Blocks.__init__).parameters:
         launch_kwargs["css"] = STUDIO_CSS
     if "theme" in launch_params and "theme" not in inspect.signature(gr.Blocks.__init__).parameters:
