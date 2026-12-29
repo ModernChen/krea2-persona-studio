@@ -107,7 +107,30 @@ def main(argv: List[str] | None = None) -> int:
     p_infer.add_argument("--output-dir", type=str, default="./generated", help="Directory to save generated PNGs")
     p_infer.add_argument("--prefix", type=str, default="krea2", help="Filename prefix")
 
+    p_ui = sub.add_parser("ui", help="Launch Krea 2 Gradio Studio WebUI (ideal for Colab)")
+    p_ui.add_argument("--model", type=str, default="turbo", help="Default model preset: turbo | raw")
+    p_ui.add_argument("--no-preload", action="store_true", help="Delay model loading until first generate click")
+    p_ui.add_argument("--no-share", action="store_true", help="Disable public gradio.live link")
+    p_ui.add_argument("--port", type=int, default=7860, help="Local Gradio server port")
+    p_ui.add_argument("--output-dir", type=str, default=None, help="Directory to save generated images")
+
     args = parser.parse_args(argv)
+
+    if args.command == "ui":
+        token = resolve_secret("HF_TOKEN")
+        if token:
+            os.environ["HF_TOKEN"] = token
+            os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+        from .ui_gradio import launch_gradio_studio
+
+        launch_gradio_studio(
+            default_model=args.model,
+            preload_model=not args.no_preload,
+            share=not args.no_share,
+            server_port=args.port,
+            output_dir=args.output_dir,
+        )
+        return 0
 
     if args.command == "infer":
         token = resolve_secret("HF_TOKEN")
