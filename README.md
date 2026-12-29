@@ -30,11 +30,13 @@ krea2-persona-studio/
 │   ├── train_krea2.py             # Stage 3：ostris/ai-toolkit Krea-2-Raw LoRA 訓練與權重檢查
 │   ├── evaluate.py                # Stage 4：Krea-2-Turbo 8 步驗收 ＋ InsightFace 自動相似度挑冠軍
 │   ├── infer.py                   # 獨立推論引擎：Krea-2-Turbo / Raw 互動生圖 ＋ LoRA 熱插拔
-│   ├── ui_gradio.py               # Gradio 暗黑工作室圖形網頁（自動掃描 Drive LoRA、一鍵場景、藝廊）
+│   ├── ui_gradio.py               # Gradio 暗黑工作室網頁 ＋ 內建標準 MCP Server
+│   ├── agent_worker.py            # Colab 背景 AI 代操監聽器（Google Drive 指令佇列 ＋ 遠端關機）
+│   ├── agent_client.py            # AI 端命令列客戶端（查狀態、派發生圖、確認成品、遠端釋放 GPU）
 │   └── cli.py                     # 統一命令列入口（支援 run / setup / infer / ui）
 ├── notebooks/
 │   ├── Krea2_Runner.ipynb         # 極簡 4-Cell Colab 訓練執行器（自動拉取最新 pipeline/）
-│   └── Krea2_Colab_Inference.ipynb # 一鍵啟動 Krea 2 Studio 圖形網頁（Gradio WebUI）
+│   └── Krea2_Colab_Inference.ipynb # 一鍵啟動雙軌工作站（手動 Gradio 網頁 ＋ AI 遠端代操）
 └── workflows/
     └── ComfyUI_Krea2_Turbo_LoRA_Workflow.json
 ```

@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import inspect
 import os
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from .infer import Krea2Generator, parse_resolution
@@ -242,14 +243,36 @@ def list_history_images(output_dir: str, limit: int = 40) -> List[Tuple[str, str
     return [(p, os.path.basename(p)) for p in files]
 
 
+def scan_lora_catalog(search_roots: Optional[List[str]] = None) -> List[Dict[str, str]]:
+    """Return structured list of available LoRA files with auto-discovered trigger words for AI agents."""
+    mapping = scan_lora_files(search_roots)
+    catalog: List[Dict[str, str]] = []
+    for label, path in mapping.items():
+        if not path:
+            continue
+        trig, subj = _read_trigger_for_lora(path)
+        catalog.append(
+            {
+                "label": label,
+                "filename": os.path.basename(path),
+                "path": path,
+                "trigger_word": trig,
+                "subject": subj,
+            }
+        )
+    return catalog
+
+
 def create_gradio_app(
     default_model: str = "turbo",
     output_dir: Optional[str] = None,
     lora_search_roots: Optional[List[str]] = None,
+    gpu_lock: Optional[threading.Lock] = None,
 ):
-    """Build and return the Gradio Blocks studio app (engine loads lazily or pre-warmed)."""
+    """Build and return the Gradio Blocks studio app, model loader, and shared GPU lock."""
     import gradio as gr
 
+    shared_lock = gpu_lock or threading.Lock()
     resolved_out_dir = output_dir or (
         os.path.join(DEFAULT_DRIVE_ROOT, "generated")
         if os.path.exists("/content/drive/MyDrive")
@@ -322,28 +345,27 @@ def create_gradio_app(
             raise gr.Error("請先輸入生圖提示詞，或點選下方的一鍵場景模板！")
 
         model_key = MODEL_LABELS.get(model_label, "turbo")
-        progress(0.08, desc=f"準備模型 ({model_key})...")
-        engine = _get_or_load_engine(model_key)
-
         effective_lora = (custom_lora_path or "").strip() or runtime_state["lora_map"].get(lora_label, "")
-        progress(0.18, desc="設定 LoRA 權重...")
-        engine.set_lora(effective_lora, weight=float(lora_weight))
-
         width, height = parse_resolution(ASPECT_PRESETS.get(aspect_label, "1024x1024"))
         target_dir = (save_dir or resolved_out_dir).strip()
 
-        progress(0.25, desc=f"正在生成 {int(num_images)} 張圖片（{width}×{height}）...")
-        results = engine.generate(
-            prompt=prompt.strip(),
-            width=width,
-            height=height,
-            num_images=int(num_images),
-            steps=int(steps),
-            guidance_scale=float(cfg_scale),
-            seed=int(seed),
-            output_dir=target_dir,
-            prefix="krea2_studio",
-        )
+        progress(0.10, desc=f"等待 GPU 就緒並載入模型 ({model_key})...")
+        with shared_lock:
+            engine = _get_or_load_engine(model_key)
+            progress(0.20, desc="設定 LoRA 權重...")
+            engine.set_lora(effective_lora, weight=float(lora_weight))
+            progress(0.28, desc=f"正在生成 {int(num_images)} 張圖片（{width}×{height}）...")
+            results = engine.generate(
+                prompt=prompt.strip(),
+                width=width,
+                height=height,
+                num_images=int(num_images),
+                steps=int(steps),
+                guidance_scale=float(cfg_scale),
+                seed=int(seed),
+                output_dir=target_dir,
+                prefix="krea2_studio",
+            )
 
         gallery_items = []
         seeds_used = []
@@ -381,7 +403,7 @@ def create_gradio_app(
     initial_lora_choices = list(runtime_state["lora_map"].keys())
 
     # Gradio 5 vs Gradio 6 compatibility for theme/css kwargs
-    blocks_kwargs: Dict[str, Any] = {"title": "Krea 2 Studio — Colab 圖形化生圖工坊"}
+    blocks_kwargs: Dict[str, Any] = {"title": "Krea 2 Studio — 雙軌生圖工坊（手動 WebUI ＋ AI 代操）"}
     blocks_params = inspect.signature(gr.Blocks.__init__).parameters
     if "css" in blocks_params:
         blocks_kwargs["css"] = STUDIO_CSS
@@ -399,8 +421,11 @@ def create_gradio_app(
                 <div class="studio-mark">K2</div>
                 <div>
                   <h1 class="studio-title">Krea 2 Studio</h1>
-                  <p class="studio-sub">Colab 圖形化生圖工坊 · Turbo 8 步極速出圖 · Google Drive LoRA 自動掃描與熱插拔</p>
+                  <p class="studio-sub">雙軌模式：手動圖形生圖工坊 · AI 遠端代操通道（Google Drive）· 內建標準 MCP Server</p>
                 </div>
+              </div>
+              <div style="font-size:12px;color:#bcebd3;background:rgba(69,196,134,0.14);border:1px solid rgba(69,196,134,0.35);padding:6px 12px;border-radius:999px;white-space:nowrap;">
+                🤖 雙軌待命中（手動 ＋ AI 代操）
               </div>
             </div>
             """
@@ -543,7 +568,7 @@ def create_gradio_app(
                                 object_fit="contain",
                                 show_label=False,
                             )
-                            status_output = gr.Markdown("💡 準備就緒！輸入提示詞或點選場景模板，按下 **「🚀 立即生成圖片」** 即可出圖。")
+                            status_output = gr.Markdown("💡 準備就緒！你可以直接在這裡手動生圖，或在 Antigravity 對話中直接下指令讓 AI 遠端代操。")
 
             with gr.Tab("📁 歷史作品藝廊（Google Drive）"):
                 with gr.Row():
@@ -583,6 +608,7 @@ def create_gradio_app(
                 save_dir_box,
             ],
             outputs=[gallery, status_output, history_gallery],
+            api_name="generate_image",
         )
         refresh_history_btn.click(
             fn=on_refresh_history,
@@ -590,7 +616,7 @@ def create_gradio_app(
             outputs=[history_gallery, history_status],
         )
 
-    return demo, _get_or_load_engine
+    return demo, _get_or_load_engine, shared_lock
 
 
 def launch_gradio_studio(
@@ -599,13 +625,36 @@ def launch_gradio_studio(
     share: bool = True,
     server_port: int = 7860,
     output_dir: Optional[str] = None,
+    enable_drive_agent: bool = True,
+    enable_mcp: bool = True,
 ) -> None:
-    """Pre-warm optional model and launch the Gradio Studio UI cleanly across Gradio 4/5/6."""
+    """Pre-warm optional model, start Drive AI agent worker, and launch Gradio Studio + MCP cleanly."""
     import gradio as gr
 
-    demo, loader = create_gradio_app(default_model=default_model, output_dir=output_dir)
+    resolved_out_dir = output_dir or (
+        os.path.join(DEFAULT_DRIVE_ROOT, "generated")
+        if os.path.exists("/content/drive/MyDrive")
+        else "/content/generated"
+    )
+    demo, loader, shared_lock = create_gradio_app(default_model=default_model, output_dir=resolved_out_dir)
+
     if preload_model:
-        loader(default_model)
+        with shared_lock:
+            loader(default_model)
+
+    # Path B: Start background Google Drive command queue worker sharing the exact same GPU model
+    if enable_drive_agent and os.path.exists("/content/drive/MyDrive"):
+        from .agent_worker import DriveAgentWorker
+
+        worker = DriveAgentWorker(
+            get_engine_fn=loader,
+            gpu_lock=shared_lock,
+            scan_loras_fn=scan_lora_catalog,
+            queue_root=os.path.join(DEFAULT_DRIVE_ROOT, "agent_queue"),
+            output_dir=resolved_out_dir,
+            default_model=default_model,
+        )
+        worker.start()
 
     launch_kwargs: Dict[str, Any] = {
         "share": share,
@@ -616,6 +665,8 @@ def launch_gradio_studio(
         "show_error": True,
     }
     launch_params = inspect.signature(demo.launch).parameters
+    if enable_mcp and "mcp_server" in launch_params:
+        launch_kwargs["mcp_server"] = True
     if "css" in launch_params and "css" not in inspect.signature(gr.Blocks.__init__).parameters:
         launch_kwargs["css"] = STUDIO_CSS
     if "theme" in launch_params and "theme" not in inspect.signature(gr.Blocks.__init__).parameters:
