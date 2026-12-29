@@ -3,6 +3,8 @@
 端到端自動化 **Krea 2 真實人物 LoRA** 工作流：整合網頁建角工坊（**Persona Studio**）、模組化 Python 訓練與驗收引擎（**`pipeline/`**）、極簡 Google Colab 執行器（**`notebooks/Krea2_Runner.ipynb`**），以及 ComfyUI 8 步極速出圖工作流。
 
 - **線上前端（Persona Studio）**：https://krea2-persona-studio.cloud.run
+- **一鍵開啟 Colab 快速生圖測試（Turbo / LoRA）**：https://colab.research.google.com/github/ModernChen/krea2-persona-studio/blob/main/notebooks/Krea2_Colab_Inference.ipynb
+- **一鍵開啟 Colab 自動訓練執行器**：https://colab.research.google.com/github/ModernChen/krea2-persona-studio/blob/main/notebooks/Krea2_Runner.ipynb
 
 ---
 
@@ -19,7 +21,7 @@ krea2-persona-studio/
 │       ├── imageRoutes.js         # /api/generate-image, /api/enhance-image, /api/frontalize-anchor
 │       └── packRoutes.js          # /api/export-pack
 ├── public/                        # Persona Studio 前端介面（IndexedDB 自動存檔 + .persona.json 備份）
-├── pipeline/                      # 獨立 Python 訓練與驗收引擎（可跨 Colab / 本機 / 雲端 GPU 執行）
+├── pipeline/                      # 獨立 Python 訓練、驗收與推論引擎（可跨 Colab / 本機 / 雲端 GPU 執行）
 │   ├── config.py                  # PipelineConfig 與 config.json 載入／GPU 顯存偵測
 │   ├── deps.py                    # 自動安裝 ostris/ai-toolkit、Diffusers、spandrel、InsightFace
 │   ├── autogen.py                 # Stage 0（選用）：Nano Banana 3 鎖臉自動建角
@@ -27,9 +29,11 @@ krea2-persona-studio/
 │   ├── caption.py                 # Stage 2：Qwen3-VL-4B-Instruct 鎖臉打標
 │   ├── train_krea2.py             # Stage 3：ostris/ai-toolkit Krea-2-Raw LoRA 訓練與權重檢查
 │   ├── evaluate.py                # Stage 4：Krea-2-Turbo 8 步驗收 ＋ InsightFace 自動相似度挑冠軍
-│   └── cli.py                     # 統一命令列入口（支援 --stages 單獨重跑任一階段）
+│   ├── infer.py                   # 獨立推論引擎：Krea-2-Turbo / Raw 互動生圖 ＋ LoRA 熱插拔
+│   └── cli.py                     # 統一命令列入口（支援 run / setup / infer）
 ├── notebooks/
-│   └── Krea2_Runner.ipynb         # 極簡 4-Cell Colab 執行器（自動拉取最新 pipeline/）
+│   ├── Krea2_Runner.ipynb         # 極簡 4-Cell Colab 訓練執行器（自動拉取最新 pipeline/）
+│   └── Krea2_Colab_Inference.ipynb # 輕量級 Colab 快速生圖與 LoRA 測試工坊
 └── workflows/
     └── ComfyUI_Krea2_Turbo_LoRA_Workflow.json
 ```

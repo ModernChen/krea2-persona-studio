@@ -94,7 +94,43 @@ def main(argv: List[str] | None = None) -> int:
     p_show = sub.add_parser("show-config", help="Print resolved JSON configuration")
     p_show.add_argument("--config", type=str, default=None, help="Path to config.json")
 
+    p_infer = sub.add_parser("infer", help="Generate images directly with Krea-2-Turbo or Krea-2-Raw (+ optional LoRA)")
+    p_infer.add_argument("--prompt", type=str, required=True, help="Text prompt for image generation")
+    p_infer.add_argument("--model", type=str, default="turbo", help="Model preset: turbo | raw | HF repo id")
+    p_infer.add_argument("--resolution", type=str, default="1024x1024", help="Output WxH, e.g. 1024x1024 or 896x1152")
+    p_infer.add_argument("--num-images", type=int, default=1, help="Number of images to generate (1-16)")
+    p_infer.add_argument("--steps", type=int, default=None, help="Override inference steps (default: 8 turbo / 28 raw)")
+    p_infer.add_argument("--cfg", type=float, default=None, help="Override guidance scale (default: 0.0 turbo / 4.0 raw)")
+    p_infer.add_argument("--seed", type=int, default=-1, help="Fixed seed (-1 for random)")
+    p_infer.add_argument("--lora", type=str, default="", help="Optional path to .safetensors LoRA file")
+    p_infer.add_argument("--lora-weight", type=float, default=0.95, help="LoRA adapter weight (default: 0.95)")
+    p_infer.add_argument("--output-dir", type=str, default="./generated", help="Directory to save generated PNGs")
+    p_infer.add_argument("--prefix", type=str, default="krea2", help="Filename prefix")
+
     args = parser.parse_args(argv)
+
+    if args.command == "infer":
+        token = resolve_secret("HF_TOKEN")
+        if token:
+            os.environ["HF_TOKEN"] = token
+            os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+        from .infer import run_infer_cli
+
+        run_infer_cli(
+            prompt=args.prompt,
+            model=args.model,
+            resolution=args.resolution,
+            num_images=args.num_images,
+            steps=args.steps,
+            guidance_scale=args.cfg,
+            seed=args.seed,
+            lora_path=args.lora,
+            lora_weight=args.lora_weight,
+            output_dir=args.output_dir,
+            prefix=args.prefix,
+        )
+        return 0
+
     cfg = load_config(args.config)
 
     if args.command == "setup":
