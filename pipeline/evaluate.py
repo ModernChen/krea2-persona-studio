@@ -88,8 +88,10 @@ def run_stage4_evaluate(cfg: PipelineConfig) -> Optional[Dict[str, Any]]:
     import torch
     from diffusers import Krea2Pipeline
 
+    from .infer import optimize_krea2_memory
+
     cfg.ensure_directories()
-    _, _, is_high_vram = detect_gpu()
+    _, vram_gb, is_high_vram = detect_gpu()
 
     all_ckpts = sorted(glob.glob(os.path.join(cfg.drive_ckpt_dir, "**", "*.safetensors"), recursive=True))
     if not all_ckpts:
@@ -103,11 +105,10 @@ def run_stage4_evaluate(cfg: PipelineConfig) -> Optional[Dict[str, Any]]:
     eval_suite = build_eval_suite(cfg)
 
     print("⬇️ 載入 krea/Krea-2-Turbo 推論管線...")
-    pipe = Krea2Pipeline.from_pretrained("krea/Krea-2-Turbo", torch_dtype=torch.bfloat16)
-    if is_high_vram:
-        pipe.to("cuda")
-    else:
-        pipe.enable_model_cpu_offload()
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    pipe = Krea2Pipeline.from_pretrained("krea/Krea-2-Turbo", torch_dtype=dtype)
+    mem_mode = optimize_krea2_memory(pipe, vram_gb=vram_gb, dtype=dtype)
+    print(f"  ⚡ Turbo 驗收記憶體模式：{mem_mode}")
 
     gen_device = "cuda" if is_high_vram else "cpu"
     rows_images: List[List[Any]] = []

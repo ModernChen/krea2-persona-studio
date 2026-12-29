@@ -50,6 +50,51 @@ def parse_resolution(res: str) -> Tuple[int, int]:
     return w, h
 
 
+def optimize_krea2_memory(pipe: Any, *, vram_gb: float, dtype: Any) -> str:
+    """Configure Krea2Pipeline VRAM strategy for A100 (>=38GB), L4 (22-24GB), and <=16GB GPUs."""
+    import torch
+
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+        pipe.vae.enable_tiling()
+
+    if vram_gb >= 38.0:
+        pipe.to("cuda")
+        return "full_gpu_bf16"
+
+    # L4 (22GB) / 24GB GPUs: Krea 2 is 12.9B (~25.8GB bf16).
+    # FP8 layerwise weight casting cuts transformer VRAM to ~13GB while computing in bf16.
+    if vram_gb >= 18.0 and hasattr(pipe, "transformer") and hasattr(pipe.transformer, "enable_layerwise_casting"):
+        try:
+            pipe.transformer.enable_layerwise_casting(
+                storage_dtype=torch.float8_e4m3fn,
+                compute_dtype=dtype,
+            )
+            pipe.enable_model_cpu_offload()
+            return "fp8_layerwise_casting+model_offload"
+        except Exception as exc:
+            print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 group offload...", flush=True)
+
+    # <=16GB GPUs or fallback: block-level group offloading -> sequential offload
+    if hasattr(pipe, "enable_group_offload"):
+        try:
+            pipe.enable_group_offload(
+                onload_device=torch.device("cuda"),
+                offload_device=torch.device("cpu"),
+                offload_type="block_level",
+                num_blocks_per_group=1,
+                use_stream=True,
+                low_cpu_mem_usage=True,
+            )
+            return "block_group_offload"
+        except Exception as exc:
+            print(f"⚠️ group offload 不可用（{exc}），改用 sequential_cpu_offload...", flush=True)
+
+    pipe.enable_sequential_cpu_offload()
+    return "sequential_cpu_offload"
+
+
 class Krea2Generator:
     """Reusable Krea 2 inference engine designed for fast iterative generation in Colab or local GPU."""
 
@@ -69,14 +114,11 @@ class Krea2Generator:
 
         print(f"⬇️ 載入 {self.repo_id}（GPU: {gpu_name}, {vram_gb:.1f} GB, dtype={dtype}）...")
         self.pipe = Krea2Pipeline.from_pretrained(self.repo_id, torch_dtype=dtype)
-        if is_high_vram:
-            self.pipe.to("cuda")
-        else:
-            self.pipe.enable_model_cpu_offload()
+        self.memory_mode = optimize_krea2_memory(self.pipe, vram_gb=vram_gb, dtype=dtype)
 
         self._loaded_lora_path: Optional[str] = None
         self._loaded_lora_weight: float = 0.0
-        print(f"✅ 模型就緒：{self.repo_id}（可重複呼叫 generate() 秒速出圖！）")
+        print(f"✅ 模型就緒：{self.repo_id}（記憶體模式：{self.memory_mode}）")
 
     def set_lora(self, lora_path: Optional[str] = None, weight: float = 0.95) -> None:
         """Hot-swap, adjust weight, or unload LoRA without reloading the base model."""
@@ -176,6 +218,8 @@ class Krea2Generator:
                 + (f" -> {saved_path}" if saved_path else "")
             )
             results.append({"image": img, "path": saved_path, "seed": cur_seed, "elapsed_sec": elapsed})
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         return results
 
