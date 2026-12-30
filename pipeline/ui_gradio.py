@@ -304,6 +304,19 @@ def create_gradio_app(
         runtime_state["model_key"] = model_key
         return engine
 
+    def _unload_engine() -> None:
+        if runtime_state["engine"] is not None:
+            import gc
+            import torch
+
+            del runtime_state["engine"]
+            runtime_state["engine"] = None
+            runtime_state["model_key"] = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print("🧹 已釋放推論模型顯存以供訓練使用。", flush=True)
+
     def on_refresh_loras():
         runtime_state["lora_map"] = scan_lora_files(lora_search_roots)
         choices = list(runtime_state["lora_map"].keys())
@@ -616,7 +629,7 @@ def create_gradio_app(
             outputs=[history_gallery, history_status],
         )
 
-    return demo, _get_or_load_engine, shared_lock
+    return demo, _get_or_load_engine, shared_lock, _unload_engine
 
 
 def launch_gradio_studio(
@@ -636,7 +649,7 @@ def launch_gradio_studio(
         if os.path.exists("/content/drive/MyDrive")
         else "/content/generated"
     )
-    demo, loader, shared_lock = create_gradio_app(default_model=default_model, output_dir=resolved_out_dir)
+    demo, loader, shared_lock, unloader = create_gradio_app(default_model=default_model, output_dir=resolved_out_dir)
 
     if preload_model:
         with shared_lock:
@@ -648,6 +661,7 @@ def launch_gradio_studio(
 
         worker = DriveAgentWorker(
             get_engine_fn=loader,
+            unload_engine_fn=unloader,
             gpu_lock=shared_lock,
             scan_loras_fn=scan_lora_catalog,
             queue_root=os.path.join(DEFAULT_DRIVE_ROOT, "agent_queue"),

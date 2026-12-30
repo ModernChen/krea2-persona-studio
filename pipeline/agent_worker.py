@@ -48,8 +48,10 @@ class DriveAgentWorker:
         default_model: str = "turbo",
         poll_interval_sec: float = 3.0,
         heartbeat_interval_sec: float = 20.0,
+        unload_engine_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         self.get_engine_fn = get_engine_fn
+        self.unload_engine_fn = unload_engine_fn
         self.gpu_lock = gpu_lock
         self.scan_loras_fn = scan_loras_fn
         self.queue_root = queue_root
@@ -261,6 +263,59 @@ class DriveAgentWorker:
                     },
                 )
                 print(f"❌ [AgentWorker] 任務 {job_id} 失敗：{exc}", flush=True)
+            return
+
+        if action == "train":
+            train_cfg_dict = job.get("config") if isinstance(job.get("config"), dict) else {}
+            stages_raw = str(job.get("stages") or "preprocess,caption,train,eval")
+            try:
+                self.write_heartbeat(status="busy", extra={"current_job": job_id, "phase": "training"})
+                from .cli import parse_stages, run_pipeline
+                from .config import load_config
+                from .deps import install_dependencies
+
+                cfg = load_config(overrides=train_cfg_dict)
+                stages = parse_stages(stages_raw)
+                with self.gpu_lock:
+                    if hasattr(self, "unload_engine_fn") and callable(self.unload_engine_fn):
+                        self.unload_engine_fn()
+                    install_dependencies(cfg)
+                    run_pipeline(cfg, stages)
+
+                best_path = os.path.join(cfg.drive_best_dir, f"{cfg.project_name}_BEST.safetensors")
+                grid_path = os.path.join(cfg.drive_eval_dir, f"{cfg.project_name}_comparison_grid.jpg")
+                _atomic_write_json(
+                    out_path,
+                    {
+                        "id": job_id,
+                        "action": "train",
+                        "status": "done",
+                        "completed_at": _utc_now_iso(),
+                        "project_name": cfg.project_name,
+                        "trigger_word": cfg.trigger_word,
+                        "stages": stages,
+                        "best_lora_path": best_path if os.path.exists(best_path) else None,
+                        "comparison_grid_path": grid_path if os.path.exists(grid_path) else None,
+                        "available_loras": self.scan_loras_fn(),
+                        "error": None,
+                    },
+                )
+                self.write_heartbeat(status="online")
+                print(f"✅ [AgentWorker] 訓練任務 {job_id} 完成！冠軍 LoRA：{best_path}", flush=True)
+            except Exception as exc:
+                self.write_heartbeat(status="online")
+                _atomic_write_json(
+                    out_path,
+                    {
+                        "id": job_id,
+                        "action": "train",
+                        "status": "error",
+                        "completed_at": _utc_now_iso(),
+                        "error": str(exc),
+                        "traceback": traceback.format_exc()[-1500:],
+                    },
+                )
+                print(f"❌ [AgentWorker] 訓練任務 {job_id} 失敗：{exc}", flush=True)
             return
 
         _atomic_write_json(

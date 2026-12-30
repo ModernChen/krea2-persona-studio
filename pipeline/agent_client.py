@@ -96,21 +96,52 @@ def _ensure_folder(parent_id: Optional[str], name: str) -> str:
     return str(created["id"])
 
 
-def resolve_queue_folders(*, create: bool = False) -> Dict[str, str]:
+CACHE_PATH = "/tmp/krea2_drive_folders_cache.json"
+
+
+def _load_cached_folders() -> Optional[Dict[str, str]]:
+    if not os.path.exists(CACHE_PATH):
+        return None
+    try:
+        with open(CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if all(data.get(k) for k in ("root_id", "queue_id", "inbox_id", "outbox_id", "generated_id")):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_cached_folders(folders: Dict[str, str]) -> None:
+    try:
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(folders, f)
+    except Exception:
+        pass
+
+
+def resolve_queue_folders(*, create: bool = False, use_cache: bool = True) -> Dict[str, str]:
     """Return Drive folder IDs for root, agent_queue, inbox, outbox, and generated."""
+    if use_cache and not create:
+        cached = _load_cached_folders()
+        if cached:
+            return cached
+
     if create:
         root_id = _ensure_folder(None, ROOT_FOLDER_NAME)
         queue_id = _ensure_folder(root_id, "agent_queue")
         inbox_id = _ensure_folder(queue_id, "inbox")
         outbox_id = _ensure_folder(queue_id, "outbox")
         generated_id = _ensure_folder(root_id, "generated")
-        return {
+        folders = {
             "root_id": root_id,
             "queue_id": queue_id,
             "inbox_id": inbox_id,
             "outbox_id": outbox_id,
             "generated_id": generated_id,
         }
+        _save_cached_folders(folders)
+        return folders
 
     root = _find_child(None, ROOT_FOLDER_NAME, folders_only=True)
     if not root:
@@ -123,13 +154,16 @@ def resolve_queue_folders(*, create: bool = False) -> Dict[str, str]:
     inbox = _find_child(queue_id, "inbox", folders_only=True)
     outbox = _find_child(queue_id, "outbox", folders_only=True)
     gen = _find_child(root_id, "generated", folders_only=True)
-    return {
+    folders = {
         "root_id": root_id,
         "queue_id": queue_id,
         "inbox_id": str(inbox["id"]) if inbox else "",
         "outbox_id": str(outbox["id"]) if outbox else "",
         "generated_id": str(gen["id"]) if gen else "",
     }
+    if all(folders.values()):
+        _save_cached_folders(folders)
+    return folders
 
 
 def _download_json(file_id: str) -> Dict[str, Any]:
@@ -167,17 +201,17 @@ def _age_seconds(iso_str: str) -> float:
 
 
 def cmd_init() -> Dict[str, Any]:
-    folders = resolve_queue_folders(create=True)
+    folders = resolve_queue_folders(create=True, use_cache=False)
     return {"ok": True, "folders": folders}
 
 
 def cmd_status() -> Dict[str, Any]:
-    folders = resolve_queue_folders(create=False)
+    folders = resolve_queue_folders(create=False, use_cache=True)
     hb_file = _find_child(folders["queue_id"], "heartbeat.json", folders_only=False)
     if not hb_file:
         return {
             "online": False,
-            "reason": "尚未偵測到 Colab heartbeat.json，請先在 Colab 點一下 ▶ 啟動 Krea 2 Studio。",
+            "reason": "尚未偵測到 Colab heartbeat.json，請先打開書籤並按 Ctrl+F9 啟動 Krea 2 一鍵啟動器。",
             "folders": folders,
         }
     hb = _download_json(str(hb_file["id"]))
@@ -194,7 +228,8 @@ def cmd_status() -> Dict[str, Any]:
 
 
 def dispatch_and_wait(payload: Dict[str, Any], *, wait_sec: int = 180) -> Dict[str, Any]:
-    folders = resolve_queue_folders(create=True)
+    cached = _load_cached_folders()
+    folders = cached if cached else resolve_queue_folders(create=True, use_cache=False)
     job_id = str(payload.get("id") or f"job_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}")
     payload["id"] = job_id
 
@@ -203,7 +238,7 @@ def dispatch_and_wait(payload: Dict[str, Any], *, wait_sec: int = 180) -> Dict[s
     deadline = time.time() + max(10, int(wait_sec))
     result_name = f"{job_id}.json"
     while time.time() < deadline:
-        time.sleep(4.0)
+        time.sleep(5.0)
         res_file = _find_child(folders["outbox_id"], result_name, folders_only=False)
         if res_file and res_file.get("id"):
             receipt = _download_json(str(res_file["id"]))
@@ -224,7 +259,7 @@ def dispatch_and_wait(payload: Dict[str, Any], *, wait_sec: int = 180) -> Dict[s
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m pipeline.agent_client",
-        description="Dispatch Krea 2 generation & GPU shutdown jobs to Colab via Google Drive queue",
+        description="Dispatch Krea 2 generation, LoRA training & GPU shutdown jobs to Colab via Google Drive queue",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -243,6 +278,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_gen.add_argument("--cfg", type=float, default=None)
     p_gen.add_argument("--prefix", type=str, default="agent")
     p_gen.add_argument("--wait", type=int, default=240, help="Max seconds to wait for Colab receipt")
+
+    p_train = sub.add_parser("train", help="Dispatch a Krea-2-Raw LoRA training job to Colab GPU")
+    p_train.add_argument("--project", type=str, required=True, help="Project name slug")
+    p_train.add_argument("--trigger", type=str, default="k2char", help="Trigger word")
+    p_train.add_argument("--subject", type=str, default="woman", choices=["woman", "man", "person"])
+    p_train.add_argument("--steps", type=int, default=1500)
+    p_train.add_argument("--rank", type=int, default=32, choices=[16, 32, 64])
+    p_train.add_argument("--stages", type=str, default="preprocess,caption,train,eval")
+    p_train.add_argument("--wait", type=int, default=3600, help="Max seconds to wait for training completion")
 
     p_sd = sub.add_parser("shutdown", help="Ask Colab worker to cleanly release GPU (runtime.unassign)")
     p_sd.add_argument("--wait", type=int, default=60)
@@ -270,6 +314,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cfg is not None:
             payload["guidance_scale"] = args.cfg
         out = dispatch_and_wait(payload, wait_sec=args.wait)
+    elif args.command == "train":
+        out = dispatch_and_wait(
+            {
+                "action": "train",
+                "stages": args.stages,
+                "config": {
+                    "project_name": args.project,
+                    "trigger_word": args.trigger,
+                    "gender_or_subject": args.subject,
+                    "train_steps": args.steps,
+                    "lora_rank": args.rank,
+                },
+            },
+            wait_sec=args.wait,
+        )
     elif args.command == "shutdown":
         out = dispatch_and_wait({"action": "shutdown"}, wait_sec=args.wait)
     else:
