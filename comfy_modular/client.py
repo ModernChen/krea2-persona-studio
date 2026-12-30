@@ -91,7 +91,12 @@ class StatsTracker:
     def _pixel_scale(cls, meta: Dict[str, Any]) -> float:
         w = float(meta.get("width") or 1024)
         h = float(meta.get("height") or 1024)
-        return max(0.25, (w * h) / cls.REF_PIXELS)
+        base_scale = max(0.25, (w * h) / cls.REF_PIXELS)
+        duration = meta.get("duration_seconds")
+        if duration is not None:
+            # Normalize video work relative to a 10-second reference clip
+            return max(0.25, base_scale * (float(duration) / 10.0))
+        return base_scale
 
     def estimate_eta(
         self,

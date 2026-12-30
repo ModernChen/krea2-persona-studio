@@ -1,0 +1,36 @@
+{
+  "adapter": "minimax_h3",
+  "task": "ref2va",
+  "prompt": "subject_definitions:\n<Subject 1> is the young woman in <Picture 1>, wearing a beige trench coat.\nsummary:\n[reference generation] <Subject 1> smiles warmly at the camera at a sunlit Parisian cafe and speaks gently in Chinese.\ndetailed_description:\nSingle medium close-up shot with subtle push-in. <Subject 1> speaks clearly in Chinese: <d>[Chinese] (S1) 嗨，今天天氣真好，我們一起喝杯咖啡吧！</d>\noverall_soundscape:\nGentle outdoor cafe ambience.\nnon_diegetic_music:\nSoft acoustic guitar background.",
+  "size": {
+    "aspect": "16:9",
+    "megapixels": 0.4
+  },
+  "duration_seconds": 8,
+  "h3": {
+    "acceleration_profile": "prism_lite",
+    "intensity": "off"
+  },
+  "sampler": {
+    "seed": 42,
+    "fast_mode": true
+  },
+  "inputs": {
+    "images": [
+      {
+        "comfy_name": "krea2_character_portrait.png",
+        "role": "ref"
+      }
+    ]
+  },
+  "modules": {
+    "loras": [],
+    "motion_context": {
+      "enabled": false
+    }
+  },
+  "output": {
+    "filename_prefix": "H3_Modular/talking_portrait",
+    "export_ui_json": true
+  }
+}
