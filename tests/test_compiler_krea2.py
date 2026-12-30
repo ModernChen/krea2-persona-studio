@@ -10,31 +10,31 @@ from comfy_modular.context import ref
 from comfy_modular.graph import ComfyGraph
 
 
-class DummyUpscaleBlock:
-    """Test post-decode block verifying pluggable architecture without touching adapters."""
+class DummyPostFXBlock:
+    """Test custom post-decode block verifying pluggable architecture without touching adapters."""
 
-    name = "dummy_upscale"
+    name = "dummy_post_fx"
     stage = "post_decode"
 
     def is_enabled(self, spec: Dict[str, Any]) -> bool:
-        return bool(((spec.get("modules") or {}).get("upscale") or {}).get("enabled", False))
+        return bool(((spec.get("modules") or {}).get("custom_post_fx") or {}).get("enabled", False))
 
     def apply(self, graph: ComfyGraph, ctx: PipeContext, spec: Dict[str, Any]) -> None:
-        up_cfg = (spec.get("modules") or {}).get("upscale") or {}
+        fx_cfg = (spec.get("modules") or {}).get("custom_post_fx") or {}
         loader_id = graph.add(
-            "up_model",
+            "fx_model",
             "UpscaleModelLoader",
             group="Post-Processing",
-            model_name=up_cfg.get("model", "4x-UltraSharp.pth"),
+            model_name=fx_cfg.get("model", "4x-UltraSharp.pth"),
         )
-        up_id = graph.add(
-            "up_apply",
+        fx_id = graph.add(
+            "fx_apply",
             "ImageUpscaleWithModel",
             group="Post-Processing",
             upscale_model=ref(loader_id, 0),
             image=ctx.image,
         )
-        ctx.image = ref(up_id, 0)
+        ctx.image = ref(fx_id, 0)
 
 
 class TestKrea2Compiler(unittest.TestCase):
@@ -139,23 +139,23 @@ class TestKrea2Compiler(unittest.TestCase):
         self.assertAlmostEqual(api[N_SAMP]["inputs"]["denoise"], 0.75)
 
     def test_custom_post_decode_block_plugs_cleanly(self) -> None:
-        self.compiler.register_block(DummyUpscaleBlock())
+        self.compiler.register_block(DummyPostFXBlock())
 
         base_spec = {
             "adapter": "krea2_turbo",
             "prompt": "k2char, portrait",
             "sampler": {"seed": 1},
-            "modules": {"upscale": {"enabled": False}},
+            "modules": {"custom_post_fx": {"enabled": False}},
         }
         res_off = self.compiler.compile(base_spec)
-        self.assertNotIn("up_apply", res_off.api_prompt)
+        self.assertNotIn("fx_apply", res_off.api_prompt)
         self.assertEqual(res_off.api_prompt[N_SAVE]["inputs"]["images"], ["decode", 0])
 
-        base_spec["modules"]["upscale"]["enabled"] = True
+        base_spec["modules"]["custom_post_fx"]["enabled"] = True
         res_on = self.compiler.compile(base_spec)
-        self.assertIn("up_apply", res_on.api_prompt)
-        self.assertEqual(res_on.api_prompt["up_apply"]["inputs"]["image"], ["decode", 0])
-        self.assertEqual(res_on.api_prompt[N_SAVE]["inputs"]["images"], ["up_apply", 0])
+        self.assertIn("fx_apply", res_on.api_prompt)
+        self.assertEqual(res_on.api_prompt["fx_apply"]["inputs"]["image"], ["decode", 0])
+        self.assertEqual(res_on.api_prompt[N_SAVE]["inputs"]["images"], ["fx_apply", 0])
 
 
 if __name__ == "__main__":

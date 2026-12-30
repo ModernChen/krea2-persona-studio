@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .blocks.rewriter import maybe_rewrite_prompt
 from .client import ComfyClient
 from .compiler import create_default_compiler
 from .graph import ComfyGraph
@@ -111,23 +112,52 @@ def _cmd_free(args: argparse.Namespace) -> int:
     return 0
 
 
+def _maybe_upload_path(client: ComfyClient, raw_ref: Any, base_dir: Path) -> Optional[str]:
+    if not raw_ref or not isinstance(raw_ref, str):
+        return None
+    candidate = Path(raw_ref)
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    if candidate.is_file():
+        uploaded_name = client.upload_image(candidate)
+        print(f"[UPLOAD] {candidate.name} -> {uploaded_name}")
+        return uploaded_name
+    return None
+
+
 def _upload_local_inputs(client: ComfyClient, spec: Dict[str, Any], base_dir: Path) -> None:
-    """If spec['inputs']['images'] points to local paths, upload them to ComfyUI first."""
+    """If inputs or module configs point to local image files, upload them to ComfyUI first."""
     inputs = spec.get("inputs") or {}
-    images = inputs.get("images") or []
-    for item in images:
+    for item in inputs.get("images") or []:
         if not isinstance(item, dict):
             continue
-        local_ref = item.get("local_path") or item.get("comfy_name")
-        if not local_ref:
+        uploaded = _maybe_upload_path(client, item.get("local_path") or item.get("comfy_name"), base_dir)
+        if uploaded:
+            item["comfy_name"] = uploaded
+
+    modules = spec.get("modules") or {}
+    for mod_key in ("krea2_controlnet", "krea2_style", "krea2_edit"):
+        mod_cfg = modules.get(mod_key)
+        if not isinstance(mod_cfg, dict) or not mod_cfg.get("enabled", False):
             continue
-        candidate = Path(str(local_ref))
-        if not candidate.is_absolute():
-            candidate = base_dir / candidate
-        if candidate.is_file():
-            uploaded_name = client.upload_image(candidate)
-            item["comfy_name"] = uploaded_name
-            print(f"[UPLOAD] {candidate.name} -> {uploaded_name}")
+        if isinstance(mod_cfg.get("image"), str):
+            uploaded = _maybe_upload_path(client, mod_cfg["image"], base_dir)
+            if uploaded:
+                mod_cfg["image"] = uploaded
+        if isinstance(mod_cfg.get("images"), list):
+            updated_imgs = []
+            for entry in mod_cfg["images"]:
+                if isinstance(entry, str):
+                    uploaded = _maybe_upload_path(client, entry, base_dir)
+                    updated_imgs.append(uploaded or entry)
+                elif isinstance(entry, dict):
+                    uploaded = _maybe_upload_path(client, entry.get("local_path") or entry.get("comfy_name"), base_dir)
+                    if uploaded:
+                        entry["comfy_name"] = uploaded
+                    updated_imgs.append(entry)
+                else:
+                    updated_imgs.append(entry)
+            mod_cfg["images"] = updated_imgs
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -153,6 +183,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"[OK] ComfyUI ready: {msg}")
 
         _upload_local_inputs(client, spec, spec_path.parent)
+
+        if ((spec.get("modules") or {}).get("rewriter") or {}).get("enabled", False):
+            rewritten = maybe_rewrite_prompt(spec, client=client)
+            spec["prompt"] = rewritten
+            print(f"[REWRITE] Prompt updated ({len(rewritten)} chars)")
 
         compiler = create_default_compiler()
         compiled = compiler.compile(spec)
