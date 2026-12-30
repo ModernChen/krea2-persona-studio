@@ -40,20 +40,22 @@ class DriveAgentWorker:
     def __init__(
         self,
         *,
-        get_engine_fn: Callable[[str], Krea2Generator],
-        gpu_lock: threading.Lock,
-        scan_loras_fn: Callable[[], List[Dict[str, str]]],
+        get_engine_fn: Optional[Callable[[str], Any]] = None,
+        gpu_lock: Optional[threading.Lock] = None,
+        scan_loras_fn: Optional[Callable[[], List[Dict[str, str]]]] = None,
         queue_root: str = "/content/drive/MyDrive/Krea2_AutoPipeline/agent_queue",
         output_dir: str = "/content/drive/MyDrive/Krea2_AutoPipeline/generated",
         default_model: str = "turbo",
         poll_interval_sec: float = 3.0,
         heartbeat_interval_sec: float = 20.0,
         unload_engine_fn: Optional[Callable[[], None]] = None,
+        comfy_url: str = "http://127.0.0.1:8188",
     ) -> None:
         self.get_engine_fn = get_engine_fn
         self.unload_engine_fn = unload_engine_fn
-        self.gpu_lock = gpu_lock
-        self.scan_loras_fn = scan_loras_fn
+        self.gpu_lock = gpu_lock or threading.Lock()
+        self.scan_loras_fn = scan_loras_fn or (lambda: [])
+        self.comfy_url = comfy_url.rstrip("/")
         self.queue_root = queue_root
         self.inbox_dir = os.path.join(queue_root, "inbox")
         self.outbox_dir = os.path.join(queue_root, "outbox")
@@ -316,6 +318,134 @@ class DriveAgentWorker:
                     },
                 )
                 print(f"❌ [AgentWorker] 訓練任務 {job_id} 失敗：{exc}", flush=True)
+            return
+
+        if action in ("comfy_run", "comfy_compile"):
+            spec = job.get("spec") if isinstance(job.get("spec"), dict) else {}
+            target_dir = str(job.get("output_dir") or self.output_dir).strip() or self.output_dir
+            comfy_url = str(job.get("comfy_url") or self.comfy_url).strip() or self.comfy_url
+            free_after = bool(job.get("free_after", True))
+            poll_interval = float(job.get("poll_interval", 1.5))
+            enable_ws = bool(job.get("enable_ws", True))
+
+            try:
+                from pathlib import Path
+                from comfy_modular import ComfyClient, create_default_compiler
+                from comfy_modular.blocks.rewriter import maybe_rewrite_prompt
+
+                compiler = create_default_compiler()
+                if action == "comfy_compile":
+                    spec_copy = json.loads(json.dumps(spec))
+                    spec_copy.setdefault("output", {})["export_ui_json"] = True
+                    compiled = compiler.compile(spec_copy)
+                    _atomic_write_json(
+                        out_path,
+                        {
+                            "id": job_id,
+                            "action": "comfy_compile",
+                            "status": "done",
+                            "completed_at": _utc_now_iso(),
+                            "meta": compiled.meta,
+                            "api_prompt": compiled.api_prompt,
+                            "ui_workflow": compiled.ui_workflow,
+                            "error": None,
+                        },
+                    )
+                    print(f"✅ [AgentWorker] comfy_compile {job_id} 完成（{compiled.meta.get('node_count')} 節點）。", flush=True)
+                    return
+
+                self.write_heartbeat(status="busy", extra={"current_job": job_id, "phase": "comfy_run"})
+                with self.gpu_lock:
+                    if callable(self.unload_engine_fn):
+                        self.unload_engine_fn()
+
+                    client = ComfyClient(
+                        comfy_url,
+                        stats_path=Path(target_dir) / "comfy_stats.json",
+                        enable_ws=enable_ws,
+                    )
+                    try:
+                        spec_copy = json.loads(json.dumps(spec))
+                        # Auto-upload any existing local/Drive image paths referenced in inputs.images
+                        for item in (spec_copy.get("inputs") or {}).get("images") or []:
+                            if isinstance(item, dict):
+                                raw_p = str(item.get("local_path") or item.get("comfy_name") or "").strip()
+                                if raw_p and os.path.isfile(raw_p):
+                                    item["comfy_name"] = client.upload_image(raw_p)
+
+                        if ((spec_copy.get("modules") or {}).get("rewriter") or {}).get("enabled", False):
+                            spec_copy["prompt"] = maybe_rewrite_prompt(spec_copy, client=client)
+
+                        export_ui = bool(job.get("export_ui_json", True))
+                        if export_ui:
+                            spec_copy.setdefault("output", {})["export_ui_json"] = True
+
+                        compiled = compiler.compile(spec_copy)
+                        self._active_model_label = f"comfy:{compiled.meta.get('adapter', 'unknown')}"
+                        res = client.run_compiled(
+                            compiled,
+                            out_dir=target_dir,
+                            poll_interval=poll_interval,
+                            free_after=free_after,
+                        )
+                    finally:
+                        client.close()
+
+                ui_saved_path = None
+                if compiled.ui_workflow is not None:
+                    os.makedirs(target_dir, exist_ok=True)
+                    ui_saved_path = os.path.join(target_dir, f"{job_id}_workflow_ui.json")
+                    _atomic_write_json(ui_saved_path, compiled.ui_workflow)
+
+                files_meta = [
+                    {
+                        "filename": p.name,
+                        "path": str(p),
+                        "seed": res.meta.get("seed"),
+                        "elapsed_sec": res.elapsed_sec,
+                    }
+                    for p in res.downloaded_paths
+                ]
+                _atomic_write_json(
+                    out_path,
+                    {
+                        "id": job_id,
+                        "action": "comfy_run",
+                        "status": "done",
+                        "completed_at": _utc_now_iso(),
+                        "adapter": res.meta.get("adapter"),
+                        "task": res.meta.get("task"),
+                        "prompt_id": res.prompt_id,
+                        "seed": res.meta.get("seed"),
+                        "elapsed_sec": res.elapsed_sec,
+                        "output_dir": target_dir,
+                        "files": files_meta,
+                        "ui_workflow_path": ui_saved_path,
+                        "wiring_warnings": res.wiring_warnings,
+                        "meta": res.meta,
+                        "error": None,
+                    },
+                )
+                self.write_heartbeat(status="online")
+                print(
+                    f"✅ [AgentWorker] comfy_run {job_id} 完成（{res.meta.get('adapter')}，"
+                    f"{len(files_meta)} 檔），已存檔至 {target_dir}",
+                    flush=True,
+                )
+            except Exception as exc:
+                self.write_heartbeat(status="online")
+                _atomic_write_json(
+                    out_path,
+                    {
+                        "id": job_id,
+                        "action": action,
+                        "status": "error",
+                        "completed_at": _utc_now_iso(),
+                        "error": str(exc),
+                        "traceback": traceback.format_exc()[-1500:],
+                    },
+                )
+                print(f"❌ [AgentWorker] {action} 任務 {job_id} 失敗：{exc}", flush=True)
             return
 
         _atomic_write_json(

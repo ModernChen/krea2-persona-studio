@@ -799,6 +799,61 @@ finally:
     client.close()
 """
         ),
+        _code(
+            """#@title ⑤ 雙軌工作站：開啟 Toybox 風格 Web 控制台（8190）＋ 啟動 Drive AI 背景監聽
+ENABLE_DRIVE_AGENT = True  #@param {type:"boolean"}
+WEB_PORT = 8190  #@param {type:"integer"}
+
+import sys, threading
+from pathlib import Path
+
+STUDIO = Path('/content/krea2-persona-studio')
+if str(STUDIO) not in sys.path:
+    sys.path.insert(0, str(STUDIO))
+
+from comfy_modular.web_server import StudioBackend, make_http_server
+
+COMFY = Path('/content/ComfyUI')
+SHARED_GPU_LOCK = threading.Lock()
+
+if 'studio_httpd' in globals():
+    try:
+        studio_httpd.shutdown()
+        studio_httpd.server_close()
+    except Exception:
+        pass
+
+studio_backend = StudioBackend(
+    comfy_url='http://127.0.0.1:8188',
+    data_dir=DATA,
+    loras_dir=COMFY / 'models' / 'loras',
+    gpu_lock=SHARED_GPU_LOCK,
+    enable_ws=True,
+)
+studio_httpd = make_http_server(studio_backend, host='127.0.0.1', port=int(WEB_PORT))
+threading.Thread(target=studio_httpd.serve_forever, daemon=True, name='modular-web-console').start()
+print(f'🌐 Modular ComfyUI Web Console 已啟動（127.0.0.1:{WEB_PORT}）')
+
+if ENABLE_DRIVE_AGENT:
+    from pipeline.agent_worker import DriveAgentWorker
+    if 'drive_worker' in globals():
+        try:
+            drive_worker.stop()
+        except Exception:
+            pass
+    drive_worker = DriveAgentWorker(
+        gpu_lock=SHARED_GPU_LOCK,
+        scan_loras_fn=lambda: [{'name': n, 'path': str(COMFY / 'models' / 'loras' / n)} for n in studio_backend.scan_loras()],
+        queue_root='/content/drive/MyDrive/Krea2_AutoPipeline/agent_queue',
+        output_dir=str(DATA / 'agent_outputs'),
+        comfy_url='http://127.0.0.1:8188',
+    )
+    drive_worker.start()
+
+from google.colab import output
+output.serve_kernel_port_as_window(int(WEB_PORT), anchor_text='🧩 開啟 Modular ComfyUI Web 控制台')
+"""
+        ),
     ]
 
 

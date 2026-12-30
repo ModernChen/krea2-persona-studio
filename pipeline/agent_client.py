@@ -288,6 +288,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_train.add_argument("--stages", type=str, default="preprocess,caption,train,eval")
     p_train.add_argument("--wait", type=int, default=3600, help="Max seconds to wait for training completion")
 
+    p_comfy = sub.add_parser("comfy-run", help="Dispatch a modular ComfyUI TaskSpec JSON to Colab GPU")
+    p_comfy.add_argument("--spec", type=str, required=True, help="Path to TaskSpec JSON file")
+    p_comfy.add_argument("--comfy-url", type=str, default="http://127.0.0.1:8188")
+    p_comfy.add_argument("--free-after", action="store_true", help="Free ComfyUI VRAM after completion")
+    p_comfy.add_argument("--compile-only", action="store_true", help="Compile & validate without running GPU")
+    p_comfy.add_argument("--wait", type=int, default=360, help="Max seconds to wait for Colab receipt")
+
     p_sd = sub.add_parser("shutdown", help="Ask Colab worker to cleanly release GPU (runtime.unassign)")
     p_sd.add_argument("--wait", type=int, default=60)
 
@@ -326,6 +333,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "train_steps": args.steps,
                     "lora_rank": args.rank,
                 },
+            },
+            wait_sec=args.wait,
+        )
+    elif args.command == "comfy-run":
+        with open(args.spec, "r", encoding="utf-8") as f:
+            spec_obj = json.load(f)
+        out = dispatch_and_wait(
+            {
+                "action": "comfy_compile" if args.compile_only else "comfy_run",
+                "spec": spec_obj,
+                "comfy_url": args.comfy_url,
+                "free_after": bool(args.free_after),
+                "export_ui_json": True,
             },
             wait_sec=args.wait,
         )

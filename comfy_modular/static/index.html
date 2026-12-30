@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Modular ComfyUI Studio — Krea 2 × MiniMax H3</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171a23;
+      --panel-2: #1f2431;
+      --border: #2c3345;
+      --text: #e8ecf4;
+      --muted: #98a2b3;
+      --primary: #6366f1;
+      --primary-hover: #4f46e5;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+    }
+    .wrap { max-width: 1260px; margin: 0 auto; padding: 18px; display: grid; gap: 16px; }
+    header {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      font-size: 12px; padding: 4px 10px; border-radius: 999px;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .pill.ok { color: var(--success); border-color: rgba(34,197,94,0.4); }
+    .pill.err { color: var(--danger); border-color: rgba(239,68,68,0.4); }
+    .grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card h2 { margin: 0; font-size: 15px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    input, select, textarea {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 9px; padding: 8px 10px; font-size: 13px; width: 100%;
+    }
+    textarea { min-height: 92px; resize: vertical; font-family: inherit; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+    .toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 8px; }
+    .toggle {
+      display: flex; flex-direction: row; align-items: center; gap: 8px;
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px;
+      padding: 8px 10px; color: var(--text); cursor: pointer; font-size: 12px;
+    }
+    .toggle input { width: auto; accent-color: var(--primary); }
+    .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      background: var(--primary); color: #fff; border: none; border-radius: 9px;
+      padding: 9px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    button:hover { background: var(--primary-hover); }
+    button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+    button.secondary:hover { border-color: var(--primary); }
+    .tray { display: flex; flex-wrap: wrap; gap: 8px; }
+    .asset {
+      width: 92px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 5px; font-size: 11px; text-align: center; cursor: pointer;
+    }
+    .asset.selected { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+    .asset img { width: 100%; height: 68px; object-fit: cover; border-radius: 6px; display: block; margin-bottom: 4px; }
+    .job {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; font-size: 12px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .job-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .bar { height: 6px; background: var(--bg); border-radius: 999px; overflow: hidden; }
+    .bar > div { height: 100%; background: var(--primary); transition: width 0.3s; }
+    .gallery { display: flex; flex-wrap: wrap; gap: 8px; }
+    .gallery img, .gallery video { max-width: 100%; max-height: 240px; border-radius: 8px; border: 1px solid var(--border); }
+    .muted { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="title">
+        <span>🧩 Modular ComfyUI Studio</span>
+        <span id="status-pill" class="pill">連線檢查中...</span>
+      </div>
+      <div class="btns">
+        <button class="secondary" onclick="compilePreview()">📐 檢視 / 匯出畫布 UI JSON</button>
+        <button class="secondary" onclick="freeVram()">🧹 釋放顯存 (/free)</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <!-- Left: Modular Controls -->
+      <div class="card">
+        <h2>1. 底模與任務設定</h2>
+        <div class="row">
+          <label>底模 Adapter
+            <select id="adapter" onchange="syncAdapterUI()">
+              <option value="krea2_turbo">Krea 2 Turbo（8 步人物出圖）</option>
+              <option value="krea2_raw">Krea 2 Raw（精細 28 步）</option>
+              <option value="ph3_image">P-H3-Image（最多 8 圖編輯）</option>
+              <option value="minimax_h3">MiniMax H3（影音同步短片）</option>
+            </select>
+          </label>
+          <label>任務模式
+            <select id="task">
+              <option value="t2i">t2i（文生圖）</option>
+              <option value="i2i">i2i（圖生圖）</option>
+              <option value="edit">edit（參考圖編輯）</option>
+              <option value="ref2va">ref2va（H3 參考生片）</option>
+              <option value="t2va">t2va（H3 純文字生片）</option>
+              <option value="i2va">i2va（H3 首幀生片）</option>
+              <option value="fl2va">fl2va（H3 首尾幀）</option>
+            </select>
+          </label>
+          <label id="h3-profile-wrap" style="display:none">H3 加速方案
+            <select id="h3-profile">
+              <option value="prism_lite">prism_lite（省空間 37GB）</option>
+              <option value="toybox_selflift">toybox_selflift（全能 50GB）</option>
+              <option value="custom">custom（自訂加速 LoRA）</option>
+            </select>
+          </label>
+          <label id="h3-intensity-wrap" style="display:none">H3 動作強度
+            <select id="h3-intensity">
+              <option value="off">off（不掛動作 LoRA）</option>
+              <option value="low">low (×0.6)</option>
+              <option value="mid">mid (×1.0)</option>
+              <option value="high">high (×1.3)</option>
+            </select>
+          </label>
+        </div>
+
+        <label>正向提示詞（點右側素材可插入 @圖片1）
+          <textarea id="prompt">k2char, single woman in beige trench coat at an outdoor Parisian coffee shop during golden hour, candid 35mm portrait, natural skin texture</textarea>
+        </label>
+        <label>負向提示詞（Krea 2 Raw 或開啟 Turbo NAG 時生效）
+          <input id="neg-prompt" placeholder="例如：plastic skin, blurry, watermark" />
+        </label>
+
+        <div class="row">
+          <label>比例 Aspect
+            <select id="aspect">
+              <option value="3:4">3:4（直式人像）</option>
+              <option value="1:1">1:1</option>
+              <option value="16:9">16:9（寬螢幕）</option>
+              <option value="9:16">9:16（直式短片）</option>
+              <option value="4:3">4:3</option>
+            </select>
+          </label>
+          <label>長邊解析度
+            <input id="long-side" type="number" value="1344" step="32" />
+          </label>
+          <label>步數 Steps
+            <input id="steps" type="number" value="8" min="1" max="60" />
+          </label>
+          <label>Seed (-1 隨機)
+            <input id="seed" type="number" value="-1" />
+          </label>
+          <label id="h3-sec-wrap" style="display:none">影片秒數
+            <input id="seconds" type="number" value="8" min="5" max="15" />
+          </label>
+        </div>
+
+        <h2>2. 角色 LoRA 與可插拔積木</h2>
+        <div class="row">
+          <label>人物 LoRA
+            <select id="lora-name"><option value="">（不掛載）</option></select>
+          </label>
+          <label>LoRA 權重
+            <input id="lora-strength" type="number" value="0.95" step="0.05" min="0" max="2" />
+          </label>
+        </div>
+
+        <div class="toggles">
+          <label class="toggle"><input type="checkbox" id="mod-nag" /> Turbo 負向引導 (NAG)</label>
+          <label class="toggle"><input type="checkbox" id="mod-upscale" /> 高解析放大 (Upscale)</label>
+          <label class="toggle"><input type="checkbox" id="mod-refine" /> Two-Pass 潛空間精修</label>
+          <label class="toggle"><input type="checkbox" id="mod-rewrite" /> 本地改寫 + /free</label>
+          <label class="toggle"><input type="checkbox" id="mod-free" checked /> 跑完釋放顯存</label>
+        </div>
+
+        <div class="btns">
+          <button onclick="submitJob()">🚀 送出模組化生成任務</button>
+        </div>
+        <div id="compile-msg" class="muted"></div>
+      </div>
+
+      <!-- Right: Assets & Job Queue -->
+      <div class="card">
+        <h2>3. 參考素材庫（點選加入本次任務盤）</h2>
+        <div class="btns">
+          <input type="file" id="file-input" accept="image/*" style="width:auto" />
+          <button class="secondary" onclick="uploadAsset()">⬆️ 上傳參考圖</button>
+        </div>
+        <div id="tray" class="tray"></div>
+
+        <h2>4. 任務佇列與成品預覽</h2>
+        <div id="jobs" style="display:flex; flex-direction:column; gap:10px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let selectedAssets = [];
+    let cachedAssets = [];
+
+    function syncAdapterUI() {
+      const a = document.getElementById('adapter').value;
+      const isH3 = a === 'minimax_h3';
+      document.getElementById('h3-profile-wrap').style.display = isH3 ? 'flex' : 'none';
+      document.getElementById('h3-intensity-wrap').style.display = isH3 ? 'flex' : 'none';
+      document.getElementById('h3-sec-wrap').style.display = isH3 ? 'flex' : 'none';
+      const taskEl = document.getElementById('task');
+      if (isH3) taskEl.value = 'ref2va';
+      else if (a === 'ph3_image') taskEl.value = selectedAssets.length ? 'edit' : 't2i';
+      else taskEl.value = 't2i';
+      document.getElementById('steps').value = a === 'krea2_raw' ? 28 : (isH3 ? 6 : 8);
+    }
+
+    function buildSpec() {
+      const adapter = document.getElementById('adapter').value;
+      const loraName = document.getElementById('lora-name').value;
+      const loras = loraName ? [{ name: loraName, strength: parseFloat(document.getElementById('lora-strength').value || '0.95'), group: 'character', enabled: true }] : [];
+      const spec = {
+        adapter,
+        task: document.getElementById('task').value,
+        prompt: document.getElementById('prompt').value,
+        negative_prompt: document.getElementById('neg-prompt').value,
+        size: adapter === 'minimax_h3'
+          ? { aspect: document.getElementById('aspect').value, megapixels: 0.4 }
+          : { aspect: document.getElementById('aspect').value, long_side: parseInt(document.getElementById('long-side').value || '1344', 10) },
+        sampler: {
+          steps: parseInt(document.getElementById('steps').value || '8', 10),
+          seed: parseInt(document.getElementById('seed').value || '-1', 10),
+          fast_mode: true
+        },
+        modules: {
+          loras,
+          krea2_nag: { enabled: document.getElementById('mod-nag').checked },
+          upscale: {
+            enabled: document.getElementById('mod-upscale').checked,
+            scale: 2.0,
+            refine: document.getElementById('mod-refine').checked
+          },
+          rewriter: { enabled: document.getElementById('mod-rewrite').checked, provider: 'local' }
+        },
+        output: { filename_prefix: 'ModularStudio/out', export_ui_json: true }
+      };
+      if (adapter === 'minimax_h3') {
+        spec.duration_seconds = parseFloat(document.getElementById('seconds').value || '8');
+        spec.h3 = {
+          acceleration_profile: document.getElementById('h3-profile').value,
+          intensity: document.getElementById('h3-intensity').value
+        };
+      }
+      return spec;
+    }
+
+    async function refreshStatus() {
+      const r = await fetch('/api/status').then(x => x.json());
+      const pill = document.getElementById('status-pill');
+      pill.textContent = r.comfy_online ? `● ComfyUI 就緒｜${r.gpu}` : '○ ComfyUI 離線（仍可離線編譯匯出）';
+      pill.className = 'pill ' + (r.comfy_online ? 'ok' : 'err');
+      const sel = document.getElementById('lora-name');
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">（不掛載）</option>' + (r.loras || []).map(l => `<option value="${l}">${l}</option>`).join('');
+      if (prev) sel.value = prev;
+    }
+
+    async function refreshAssets() {
+      const r = await fetch('/api/assets').then(x => x.json());
+      cachedAssets = r.assets || [];
+      const tray = document.getElementById('tray');
+      if (!cachedAssets.length) {
+        tray.innerHTML = '<span class="muted">尚無素材，上傳後點選即可用 @圖片1 標記。</span>';
+        return;
+      }
+      tray.innerHTML = cachedAssets.map(a => {
+        const idx = selectedAssets.indexOf(a.id);
+        const badge = idx >= 0 ? `#${idx + 1} ` : '';
+        return `<div class="asset ${idx >= 0 ? 'selected' : ''}" onclick="toggleAsset('${a.id}')">
+          <img src="${a.url}" alt="${a.name}" />
+          <div>${badge}${a.name.slice(0, 12)}</div>
+        </div>`;
+      }).join('');
+    }
+
+    function toggleAsset(id) {
+      const i = selectedAssets.indexOf(id);
+      if (i >= 0) selectedAssets.splice(i, 1);
+      else {
+        selectedAssets.push(id);
+        const p = document.getElementById('prompt');
+        const tag = `@圖片${selectedAssets.length}`;
+        if (!p.value.includes(tag)) p.value = `${tag} ` + p.value;
+      }
+      refreshAssets();
+    }
+
+    async function uploadAsset() {
+      const inp = document.getElementById('file-input');
+      if (!inp.files || !inp.files[0]) return;
+      const file = inp.files[0];
+      const reader = new FileReader();
+      reader.onload = async () => {
+        await fetch('/api/assets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: file.name, data_base64: reader.result })
+        });
+        inp.value = '';
+        refreshAssets();
+      };
+      reader.readAsDataURL(file);
+    }
+
+    async function compilePreview() {
+      const msg = document.getElementById('compile-msg');
+      const r = await fetch('/api/compile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spec: buildSpec(), tray_ids: selectedAssets })
+      }).then(x => x.json());
+      if (r.error) { msg.textContent = '❌ 編譯錯誤：' + r.error; return; }
+      msg.textContent = `✅ 編譯成功：${r.meta.node_count} 個節點 | 積木：[${(r.meta.applied_blocks || []).join(', ') || '無'}]`;
+      const blob = new Blob([JSON.stringify(r.ui_workflow, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${r.meta.adapter}_modular_ui.json`;
+      a.click();
+    }
+
+    async function submitJob() {
+      const r = await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          spec: buildSpec(),
+          tray_ids: selectedAssets,
+          free_after: document.getElementById('mod-free').checked
+        })
+      }).then(x => x.json());
+      document.getElementById('compile-msg').textContent = r.error ? '❌ ' + r.error : `✅ 已排入佇列：${r.id}`;
+      refreshJobs();
+    }
+
+    async function freeVram() {
+      const r = await fetch('/api/free', { method: 'POST', body: '{}' }).then(x => x.json());
+      document.getElementById('compile-msg').textContent = r.error ? '❌ ' + r.error : '🧹 已通知 ComfyUI 卸載模型釋放 VRAM';
+    }
+
+    async function refreshJobs() {
+      const r = await fetch('/api/jobs').then(x => x.json());
+      const box = document.getElementById('jobs');
+      const jobs = r.jobs || [];
+      if (!jobs.length) { box.innerHTML = '<span class="muted">尚無生成紀錄</span>'; return; }
+      box.innerHTML = jobs.slice(0, 12).map(j => {
+        const prog = j.progress || {};
+        const pct = j.status === 'done' ? 100 : (prog.progress_pct || (j.status === 'running' ? 15 : 0));
+        const sub = j.status === 'running' && prog.stage
+          ? `${prog.stage} ${prog.step || 0}/${prog.max_steps || '?'} | 預估剩餘 ~${prog.eta_sec || '?'}s`
+          : (j.status === 'done' ? `完成（${j.elapsed_sec || 0}s｜seed ${j.seed ?? '-'}）` : (j.error || j.status));
+        const media = (j.outputs || []).map(o => o.is_video
+          ? `<video controls src="${o.url}"></video>`
+          : `<a href="${o.url}" target="_blank"><img src="${o.url}" /></a>`
+        ).join('');
+        const uiLink = j.ui_workflow_url ? `<a href="${j.ui_workflow_url}" download style="color:#818cf8">下載 UI JSON</a>` : '';
+        return `<div class="job">
+          <div class="job-top"><strong>${j.adapter}</strong><span class="muted">${sub} ${uiLink}</span></div>
+          <div class="bar"><div style="width:${pct}%"></div></div>
+          <div class="muted">${(j.prompt || '').slice(0, 110)}</div>
+          ${media ? `<div class="gallery">${media}</div>` : ''}
+        </div>`;
+      }).join('');
+    }
+
+    syncAdapterUI();
+    refreshStatus();
+    refreshAssets();
+    refreshJobs();
+    setInterval(refreshJobs, 3000);
+  </script>
+</body>
+</html>
