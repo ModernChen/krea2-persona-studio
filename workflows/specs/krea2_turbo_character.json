@@ -1,0 +1,40 @@
+{
+  "adapter": "krea2_turbo",
+  "task": "t2i",
+  "prompt": "k2char, single woman, wearing a beige trench coat at an outdoor Parisian coffee shop during golden hour, candid 35mm film portrait, natural skin texture, shallow depth of field",
+  "size": {
+    "aspect": "3:4",
+    "long_side": 1344
+  },
+  "sampler": {
+    "seed": 42,
+    "steps": 8,
+    "cfg": 1.0,
+    "sampler_name": "euler",
+    "scheduler": "simple"
+  },
+  "modules": {
+    "loras": [
+      {
+        "name": "my_krea2_portrait_v1_BEST.safetensors",
+        "strength": 0.95,
+        "group": "character",
+        "enabled": true
+      },
+      {
+        "name": "film_grain_style_v1.safetensors",
+        "strength": 0.3,
+        "group": "style",
+        "enabled": false
+      }
+    ],
+    "group_multipliers": {
+      "character": 1.0,
+      "style": 1.0
+    }
+  },
+  "output": {
+    "filename_prefix": "Krea2_Character_LoRA",
+    "export_ui_json": true
+  }
+}
