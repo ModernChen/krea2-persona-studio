@@ -361,7 +361,7 @@ else:
 """
         ),
         _code(
-            """#@title ④ 透過 comfy_modular 無頭引擎一鍵生圖（即時步數 + 剩餘時間）
+            """#@title ④ 透過 comfy_modular 無頭引擎一鍵生圖（即時步數 + 剩餘時間 + Phase 3 積木開關）
 ADAPTER = "krea2_turbo"  #@param ["krea2_turbo", "krea2_raw"]
 PROMPT = "k2char, single woman in beige trench coat at an outdoor Parisian coffee shop during golden hour, candid 35mm portrait, natural skin texture, shallow depth of field"  #@param {type:"string"}
 NEGATIVE_PROMPT = ""  #@param {type:"string"}
@@ -371,6 +371,10 @@ ASPECT = "3:4"  #@param ["1:1", "3:4", "4:3", "2:3", "3:2", "16:9", "9:16"]
 LONG_SIDE = 1344  #@param {type:"integer"}
 STEPS = 8  #@param {type:"integer"}
 SEED = -1  #@param {type:"integer"}
+#@markdown ### Phase 3 可插拔積木開關（關閉時完全不進圖）
+ENABLE_NAG = False  #@param {type:"boolean"}
+ENABLE_UPSCALE = False  #@param {type:"boolean"}
+ENABLE_TWO_PASS_REFINE = False  #@param {type:"boolean"}
 EXPORT_UI_JSON = True  #@param {type:"boolean"}
 
 import json, sys
@@ -400,7 +404,11 @@ spec = {
     'negative_prompt': NEGATIVE_PROMPT,
     'size': {'aspect': ASPECT, 'long_side': int(LONG_SIDE)},
     'sampler': {'steps': int(STEPS), 'seed': int(SEED)},
-    'modules': {'loras': loras},
+    'modules': {
+        'loras': loras,
+        'krea2_nag': {'enabled': bool(ENABLE_NAG), 'negative_prompt': NEGATIVE_PROMPT},
+        'upscale': {'enabled': bool(ENABLE_UPSCALE), 'scale': 2.0, 'refine': bool(ENABLE_TWO_PASS_REFINE)},
+    },
     'output': {'filename_prefix': 'Krea2_Modular/run', 'export_ui_json': bool(EXPORT_UI_JSON)},
 }
 

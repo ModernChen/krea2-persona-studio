@@ -118,12 +118,26 @@ class WorkflowCompiler:
 
 
 def create_default_compiler() -> WorkflowCompiler:
-    """Create a WorkflowCompiler pre-loaded with Phase 1 adapters and blocks."""
+    """Create a WorkflowCompiler pre-loaded with Krea 2 adapters and Phase 1-3 blocks."""
     from .adapters.krea2 import Krea2Adapter
+    from .blocks.krea2_controlnet import Krea2ControlNetBlock
+    from .blocks.krea2_edit import Krea2EditBlock
+    from .blocks.krea2_nag import Krea2NAGBlock
+    from .blocks.krea2_style import Krea2StyleTransferBlock
     from .blocks.lora_stack import LoraStackBlock
+    from .blocks.upscale import UpscaleBlock
 
     compiler = WorkflowCompiler()
     compiler.register_adapter(Krea2Adapter(variant="turbo"))
     compiler.register_adapter(Krea2Adapter(variant="raw"))
+
+    # Stage: model
     compiler.register_block(LoraStackBlock())
+    # Stage: pre_sampler (edit replaces ienc first, then control/style/NAG patch model)
+    compiler.register_block(Krea2EditBlock())
+    compiler.register_block(Krea2ControlNetBlock())
+    compiler.register_block(Krea2StyleTransferBlock())
+    compiler.register_block(Krea2NAGBlock())
+    # Stage: post_decode
+    compiler.register_block(UpscaleBlock())
     return compiler

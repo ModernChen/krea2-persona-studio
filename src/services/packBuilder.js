@@ -1,5 +1,7 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const JSZip = require('jszip');
 
 const ROOT_DIR = path.resolve(__dirname, '..', '..');
@@ -101,6 +103,60 @@ function customizeComfyWorkflow(rawText, params) {
   return JSON.stringify(wf, null, 2);
 }
 
+function buildModularTaskSpec(params) {
+  return {
+    adapter: 'krea2_turbo',
+    task: 't2i',
+    prompt: `${params.triggerWord}, single ${params.subject}, wearing a beige trench coat at an outdoor Parisian coffee shop during golden hour, candid 35mm film portrait, natural skin texture, shallow depth of field`,
+    negative_prompt: '',
+    size: { aspect: '3:4', long_side: 1344 },
+    sampler: { seed: 42, steps: 8, cfg: 1.0, sampler_name: 'euler', scheduler: 'simple' },
+    modules: {
+      loras: [
+        {
+          name: `${params.projectName}_BEST.safetensors`,
+          strength: 0.95,
+          group: 'character',
+          enabled: true,
+        },
+      ],
+      krea2_nag: { enabled: false, phi: 4.0, tau: 2.5, alpha: 0.25 },
+      krea2_controlnet: { enabled: false, control_type: 'pose', lora_name: '', image: '', strength: 1.0 },
+      krea2_style: { enabled: false, image: '', mode: 'recommended', style_strength: 1.0 },
+      krea2_edit: { enabled: false, backend: 'krea2edit', images: [] },
+      upscale: { enabled: false, model: '4x-UltraSharp.pth', scale: 2.0, refine: false },
+      rewriter: { enabled: false, provider: 'local' },
+    },
+    output: {
+      filename_prefix: `${params.projectName}_Krea2`,
+      export_ui_json: true,
+    },
+  };
+}
+
+function compileModularUiWorkflow(taskSpec) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krea2-pack-'));
+  const specFile = path.join(tmpDir, 'spec.json');
+  const uiFile = path.join(tmpDir, 'workflow_ui.json');
+  try {
+    fs.writeFileSync(specFile, JSON.stringify(taskSpec, null, 2), 'utf8');
+    execFileSync(
+      'python3',
+      ['-m', 'comfy_modular.cli', 'compile', specFile, '--out-ui', uiFile],
+      { cwd: ROOT_DIR, stdio: 'pipe', timeout: 10000 }
+    );
+    if (fs.existsSync(uiFile)) {
+      return fs.readFileSync(uiFile, 'utf8');
+    }
+    return null;
+  } catch {
+    // Graceful fallback when running in a minimal Node-only container without python3
+    return null;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function addDirectoryToZip(zipFolder, dirPath) {
   if (!fs.existsSync(dirPath)) return;
   for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
@@ -134,9 +190,13 @@ async function buildTrainingPackZip({ projectName, triggerWord, subject, trainSt
   const configObj = buildPipelineConfigJson(params);
   zip.file('config.json', JSON.stringify(configObj, null, 2));
 
-  // 3. Bundled modular Python pipeline/ package (offline fallback alongside GitHub auto-pull)
+  // 3. Bundled modular Python pipeline/ & comfy_modular/ packages (offline fallback alongside GitHub auto-pull)
   const pipelineDir = path.join(ROOT_DIR, 'pipeline');
   addDirectoryToZip(zip.folder('pipeline'), pipelineDir);
+  const modularDir = path.join(ROOT_DIR, 'comfy_modular');
+  if (fs.existsSync(modularDir)) {
+    addDirectoryToZip(zip.folder('comfy_modular'), modularDir);
+  }
 
   // 4. Thin modular Colab Runner Notebook
   const nbPath = path.join(ROOT_DIR, 'notebooks', 'Krea2_Runner.ipynb');
@@ -145,11 +205,19 @@ async function buildTrainingPackZip({ projectName, triggerWord, subject, trainSt
     zip.file(`${params.projectName}_Colab_Runner.ipynb`, customizeRunnerNotebook(nbRaw, params));
   }
 
-  // 5. Pre-configured ComfyUI Turbo Workflow
-  const wfPath = path.join(ROOT_DIR, 'workflows', 'ComfyUI_Krea2_Turbo_LoRA_Workflow.json');
-  if (fs.existsSync(wfPath)) {
-    const wfRaw = fs.readFileSync(wfPath, 'utf8');
-    zip.file(`${params.projectName}_ComfyUI_Krea2_Turbo.json`, customizeComfyWorkflow(wfRaw, params));
+  // 5. Modular TaskSpec + Pre-configured ComfyUI Turbo UI Workflow (auto-layout via comfy_modular)
+  const taskSpec = buildModularTaskSpec(params);
+  zip.file(`${params.projectName}_TaskSpec.json`, JSON.stringify(taskSpec, null, 2));
+
+  const modularUiJson = compileModularUiWorkflow(taskSpec);
+  if (modularUiJson) {
+    zip.file(`${params.projectName}_ComfyUI_Krea2_Turbo.json`, modularUiJson);
+  } else {
+    const wfPath = path.join(ROOT_DIR, 'workflows', 'ComfyUI_Krea2_Turbo_LoRA_Workflow.json');
+    if (fs.existsSync(wfPath)) {
+      const wfRaw = fs.readFileSync(wfPath, 'utf8');
+      zip.file(`${params.projectName}_ComfyUI_Krea2_Turbo.json`, customizeComfyWorkflow(wfRaw, params));
+    }
   }
 
   // 6. Localized README
@@ -166,8 +234,10 @@ async function buildTrainingPackZip({ projectName, triggerWord, subject, trainSt
     '- input_photos/                          已挑選核准的人物訓練素材',
     '- config.json                            結構化訓練參數檔（Colab 引擎直接讀取）',
     '- pipeline/                              獨立 Python 訓練引擎（前處理、放大、打標、訓練、驗收）',
+    '- comfy_modular/                         模組化 ComfyUI 積木編譯與執行引擎',
     `- ${params.projectName}_Colab_Runner.ipynb      極簡版 Colab 執行器（自動同步 GitHub 最新引擎）`,
-    `- ${params.projectName}_ComfyUI_Krea2_Turbo.json  ComfyUI 8 步極速出圖工作流`,
+    `- ${params.projectName}_TaskSpec.json           模組化任務規格檔（可自由開關 LoRA/NAG/ControlNet/Style/Edit/Upscale）`,
+    `- ${params.projectName}_ComfyUI_Krea2_Turbo.json  自動排版含分群框的 ComfyUI 8 步極速出圖工作流`,
     '',
     '【只要 3 步完成訓練與出圖】',
     '1. 將解壓後的 input_photos/ 內所有照片上傳到 Google Drive：',
