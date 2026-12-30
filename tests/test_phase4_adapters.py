@@ -217,7 +217,7 @@ class TestMiniMaxH3Adapter(unittest.TestCase):
                 src = cell["source"] if isinstance(cell["source"], str) else "".join(cell["source"])
                 compile(src, f"studio_cell_{idx}", "exec")
                 all_src += src + "\n"
-        for marker in ("safe_required_gb", "shutil.rmtree(HF_TMP", "free_after=True", "H3_PROFILE"):
+        for marker in ("safe_required_gb", "shutil.rmtree(HF_TMP", "free_after=free_between", "RESOLVED_H3_PROFILE", "AUTO_DISCONNECT_WHEN_DONE", "comfy_vram_flags"):
             self.assertIn(marker, all_src)
 
 

@@ -466,27 +466,26 @@ def build_krea2_h3_studio_cells(slash_fix_src: str) -> List[Dict[str, Any]]:
     """Build cross-modal Krea 2 + MiniMax H3 + P-H3-Image Colab studio notebook with disk guard."""
     return [
         _md(
-            """# Krea 2 × MiniMax H3 跨模態模組化工作室｜Google Colab（L4 / A100）
+            """# Krea 2 × MiniMax H3 跨模態模組化工作室｜Google Colab（L4 / A100 / H100 全支援）
 
-同一套 `comfy_modular` 編譯與監控引擎，支援 **Krea 2 人物定妝照 → `POST /free` 釋放顯存 → MiniMax H3 會說話短片（含延伸影片）** 與選配 **P-H3-Image（共用 H3 UNET）**。
+同一套 `comfy_modular` 編譯與監控引擎，支援 **Krea 2 人物定妝照 → MiniMax H3 會說話短片（含延伸影片）** 與選配 **P-H3-Image（共用 H3 UNET）**。
 
-### 硬碟空間參考（Colab L4 通常剩 140–180 GB）
-- **只裝 H3 `prism_lite`**（數字人最省空間）：約 **48 GB**
-- **Krea 2 ＋ H3 `prism_lite`**（推薦跨模態組合）：約 **66 GB**
-- **H3 `toybox_selflift`**（含加速/動作 LoRA ＋ Semantic Bridge ＋ SelfLift）：再 **+13 GB**
-- **選配 P-H3-Image**（共用 PRISM UNET 多圖編輯）：再 **+10 GB**
-- **選配本地 9B 改寫模型**：再 **+7 GB**（建議改用 Gemini API，0 GB 空間）
+### GPU 自動分級最佳化（不限 L4，切到 A100 / H100 自動升級）
+- **L4 (24GB)**：預設 `prism_lite` ＋ `480p (0.4MP)` ＋ 跨模型 `/free` 省顯存
+- **A100 (40GB)**：預設 `toybox_selflift` ＋ `720p (0.9MP)` ＋ 8 步 SelfLift
+- **A100 (80GB) / H100 (80GB)**：自動啟用 ComfyUI `--highvram` 常駐免重載 ＋ 預設 `1080p (1.5MP)` ＋ 12 步精細採樣
+- **防燒點數保護**：Cell ④ 內建 `AUTO_DISCONNECT_WHEN_DONE` 開關，高階卡跑完自動斷線釋放計費。
 
-> Cell ① 會自動依你的勾選計算「實際所需 GB ＋ 18 GB 緩衝」，若這台 VM 空間不夠會直接提示你取消哪項，避免抓到一半爆碟。
+### 硬碟空間參考
+- 只裝 H3 `prism_lite`：約 **48 GB** ｜ Krea 2 ＋ H3 `prism_lite`：約 **66 GB**
+- 升級 `toybox_selflift`：**+13 GB** ｜ P-H3-Image：**+10 GB** ｜ 本地 9B 改寫：**+7 GB**（建議改用 Gemini API，0 GB）
 """
         ),
         _code(
-            "#@title ① 動態磁碟預算檢查 ＋ 安裝 ComfyUI（CUDA 13）＋ 依需求安裝節點\n"
+            "#@title ① GPU 分級偵測 ＋ 動態磁碟預算檢查 ＋ 安裝 ComfyUI（CUDA 13）\n"
             "REPO_BRANCH = 'main'  #@param {type:'string'}\n"
-            "#@markdown ### 選擇 H3 加速方案\n"
-            "#@markdown - `prism_lite`：0 顆額外 LoRA、6 步出片（最省空間 ~37 GB）\n"
-            "#@markdown - `toybox_selflift`：drama/accel/action 分組 LoRA ＋ Semantic Bridge ＋ SelfLift（~50 GB）\n"
-            "H3_PROFILE = 'prism_lite'  #@param ['prism_lite', 'toybox_selflift']\n"
+            "#@markdown ### H3 加速方案（`auto` 會依 GPU 自動選：L4→`prism_lite`、A100/H100→`toybox_selflift`）\n"
+            "H3_PROFILE = 'auto'  #@param ['auto', 'prism_lite', 'toybox_selflift']\n"
             "#@markdown ### 選配模組（會即時納入下方硬碟空間檢查）\n"
             "INSTALL_KREA2 = True  #@param {type:'boolean'}\n"
             "INSTALL_PH3_IMAGE = False  #@param {type:'boolean'}\n"
@@ -496,20 +495,25 @@ def build_krea2_h3_studio_cells(slash_fix_src: str) -> List[Dict[str, Any]]:
 from pathlib import Path
 
 if not torch.cuda.is_available():
-    raise RuntimeError('未偵測到 GPU：請切換至 L4 或 A100 GPU 後重跑。')
+    raise RuntimeError('未偵測到 GPU：請切換至 L4、A100 或 H100 GPU 後重跑。')
 
 gpu_name = torch.cuda.get_device_name(0)
 cap = torch.cuda.get_device_capability(0)
-vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+GPU_VRAM_GB = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
 drv = subprocess.run(
     ['nvidia-smi', '--query-gpu=driver_version', '--format=csv,noheader'],
     capture_output=True, text=True
 ).stdout.strip()
 free_gb = shutil.disk_usage('/content').free / (1024 ** 3)
 
+if H3_PROFILE == 'auto':
+    RESOLVED_H3_PROFILE = 'toybox_selflift' if GPU_VRAM_GB >= 36.0 else 'prism_lite'
+else:
+    RESOLVED_H3_PROFILE = H3_PROFILE
+
 # 動態計算實際磁碟需求 + 18 GiB 安全緩衝
 required_gb = 12 + 37  # ComfyUI + H3 PRISM base
-if H3_PROFILE == 'toybox_selflift':
+if RESOLVED_H3_PROFILE == 'toybox_selflift':
     required_gb += 13
 if INSTALL_KREA2:
     required_gb += 18
@@ -519,20 +523,21 @@ if INCLUDE_LOCAL_REWRITER:
     required_gb += 7
 safe_required_gb = required_gb + 18
 
-print(f'GPU: {gpu_name} | capability {cap} | VRAM {vram_gb:.1f} GiB | driver {drv}')
+print(f'GPU: {gpu_name} | capability {cap} | VRAM {GPU_VRAM_GB:.1f} GiB | driver {drv}')
+print(f'選定 H3 方案：{RESOLVED_H3_PROFILE}（來源：{H3_PROFILE}）')
 print(f'磁碟可用：{free_gb:.1f} GiB | 本次勾選預估需：{required_gb} GiB（含 18 GiB 緩衝：{safe_required_gb} GiB）')
 
 if cap < (8, 0):
-    raise RuntimeError(f'算力 {cap} 低於 8.0，跑不動 H3 int8 模型，請換 L4 或 A100。')
+    raise RuntimeError(f'算力 {cap} 低於 8.0，跑不動 H3 int8 模型，請換 L4、A100 或 H100。')
 if int(drv.split('.')[0]) < 580:
-    raise RuntimeError(f'驅動 {drv} 低於 580（H3 int8 ConvRot 需要 CUDA 13），請換一台 L4 執行階段。')
+    raise RuntimeError(f'驅動 {drv} 低於 580（H3 int8 ConvRot 需要 CUDA 13），請換一台執行階段。')
 if free_gb < safe_required_gb:
     tips = []
     if INCLUDE_LOCAL_REWRITER:
         tips.append('取消 INCLUDE_LOCAL_REWRITER (-7 GB)')
     if INSTALL_PH3_IMAGE:
         tips.append('取消 INSTALL_PH3_IMAGE (-10 GB)')
-    if H3_PROFILE == 'toybox_selflift':
+    if RESOLVED_H3_PROFILE == 'toybox_selflift':
         tips.append('改選 H3_PROFILE=prism_lite (-13 GB)')
     if INSTALL_KREA2:
         tips.append('若只跑影片可取消 INSTALL_KREA2 (-18 GB)')
@@ -575,16 +580,14 @@ subprocess.run(
     check=True,
 )
 
-# Colab 代理 %2F 404 修補節點
 fix_dir = COMFY / 'custom_nodes' / 'colab_userdata_slash_fix'
 fix_dir.mkdir(parents=True, exist_ok=True)
 (fix_dir / '__init__.py').write_text(SLASH_FIX_SRC, encoding='utf-8')
 
-# H3 進階節點（僅在 toybox_selflift 或需要延伸影片時安裝）
 h3_nodes = {
     'ComfyUI-H3-Motion-Context': 'https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context.git',
 }
-if H3_PROFILE == 'toybox_selflift':
+if RESOLVED_H3_PROFILE == 'toybox_selflift':
     h3_nodes['minimax-h3-audio-t8'] = 'https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git'
     h3_nodes['comfyui-SelfLift'] = 'https://github.com/facok/comfyui-SelfLift.git'
 
@@ -594,6 +597,10 @@ for name, url in h3_nodes.items():
 
 if str(STUDIO) not in sys.path:
     sys.path.insert(0, str(STUDIO))
+
+from comfy_modular import detect_gpu_tier
+GPU_TIER = detect_gpu_tier(GPU_VRAM_GB, gpu_name)
+print(f"🚀 GPU 分級：{GPU_TIER['label']} — {GPU_TIER['note']}")
 print('✅ 環境與節點安裝完成！')
 """
         ),
@@ -618,7 +625,7 @@ FILES = [
     ('Comfy-Org/MiniMax-H3', 'vae/minimax_h3_audio_vae_fp32.safetensors', 'vae'),
 ]
 
-if H3_PROFILE == 'toybox_selflift':
+if RESOLVED_H3_PROFILE == 'toybox_selflift':
     ASSETS = 'dseditor/minimax-h3-studio-assets'
     FILES += [
         ('Comfy-Org/MiniMax-H3', 'loras/pika_h3_flex_ref2va_v1_bf16.safetensors', 'loras'),
@@ -677,7 +684,7 @@ if SYNC_PERSONA_LORAS:
     print('🎭 已同步人物 LoRA：', synced or ['(無)'])
 
 from comfy_modular.adapters.minimax_h3 import check_h3_profile_files
-missing = check_h3_profile_files(COMFY / 'models', H3_PROFILE)
+missing = check_h3_profile_files(COMFY / 'models', RESOLVED_H3_PROFILE)
 if missing:
     print('⚠️ 下列檔案缺失：', missing)
 else:
@@ -685,13 +692,23 @@ else:
 """
         ),
         _code(
-            """#@title ③ 啟動無頭 ComfyUI 引擎（輸出直寫 Google Drive）
+            """#@title ③ 啟動無頭 ComfyUI 引擎（80GB 卡自動啟用 --highvram ＋ 輸出直寫 Drive）
 SAVE_TO_DRIVE = True  #@param {type:"boolean"}
 
-import subprocess, sys, time, urllib.request
+import subprocess, sys, time, torch, urllib.request
 from pathlib import Path
 
 COMFY = Path('/content/ComfyUI')
+STUDIO = Path('/content/krea2-persona-studio')
+if str(STUDIO) not in sys.path:
+    sys.path.insert(0, str(STUDIO))
+
+from comfy_modular import detect_gpu_tier
+
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 24.0
+gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'GPU'
+GPU_TIER = detect_gpu_tier(vram_gb, gpu_name)
+
 DATA = Path('/content/krea2_h3_data')
 if SAVE_TO_DRIVE:
     from google.colab import drive
@@ -706,16 +723,20 @@ if 'comfy_proc' in globals() and comfy_proc.poll() is None:
     comfy_proc.terminate()
     comfy_proc.wait()
 
+launch_cmd = [
+    sys.executable, 'main.py',
+    '--listen', '127.0.0.1',
+    '--port', '8188',
+    '--output-directory', str(OUTPUT_ROOT),
+    '--enable-cors-header',
+    '--enable-compress-response-body',
+    *GPU_TIER['comfy_vram_flags'],
+]
+print('⚙️ ComfyUI 啟動旗標：', GPU_TIER['comfy_vram_flags'] or ['(標準顯存管理)'])
+
 comfy_log = open('/content/comfyui.log', 'w', encoding='utf-8')
 comfy_proc = subprocess.Popen(
-    [
-        sys.executable, 'main.py',
-        '--listen', '127.0.0.1',
-        '--port', '8188',
-        '--output-directory', str(OUTPUT_ROOT),
-        '--enable-cors-header',
-        '--enable-compress-response-body',
-    ],
+    launch_cmd,
     cwd=str(COMFY),
     stdout=comfy_log,
     stderr=subprocess.STDOUT,
@@ -731,18 +752,24 @@ else:
     print(Path('/content/comfyui.log').read_text(encoding='utf-8', errors='ignore')[-3000:])
     raise RuntimeError('ComfyUI 啟動失敗')
 
-print(f'🚀 跨模態無頭 ComfyUI 已啟動（輸出目錄：{OUTPUT_ROOT}）')
+print(f"🚀 跨模態無頭 ComfyUI 已啟動（{GPU_TIER['label']}｜輸出：{OUTPUT_ROOT}）")
 """
         ),
         _code(
-            """#@title ④ 跨模態流水線：Krea 2 人物定妝照 → /free 釋放顯存 → MiniMax H3 會說話短片
+            """#@title ④ 跨模態流水線：Krea 2 定妝照 → MiniMax H3 說話短片（自動依 GPU 畫質分級 ＋ 防燒點數自動斷線）
 PORTRAIT_PROMPT = "k2char, single woman in beige trench coat at an outdoor Parisian cafe during golden hour, medium close-up portrait, 35mm film"  #@param {type:"string"}
 VIDEO_PROMPT = "subject_definitions:\\n<Subject 1> is the young woman in <Picture 1>, wearing a beige trench coat.\\nsummary:\\n[reference generation] <Subject 1> smiles warmly at the camera and speaks gently in Chinese.\\ndetailed_description:\\nSingle medium close-up shot with subtle push-in. <Subject 1> speaks clearly in Chinese: <d>[Chinese] (S1) 嗨，今天天氣真好，我們一起喝杯咖啡吧！</d>\\noverall_soundscape:\\nGentle outdoor cafe ambience.\\nnon_diegetic_music:\\nSoft acoustic guitar background."  #@param {type:"string"}
 SECONDS = 8  #@param {type:"slider", min:5, max:15, step:1}
+#@markdown ### 畫質與步數（選 `auto` 會自動依 L4=480p / A100 40G=720p / A100 80G & H100=1080p）
+VIDEO_QUALITY = "auto"  #@param ["auto", "480p (0.4MP)", "720p (0.9MP)", "1080p (1.5MP)", "custom"]
+CUSTOM_MP = 0.9  #@param {type:"number"}
+FAST_MODE = "auto"  #@param ["auto", "fast", "normal"]
 ACTION_INTENSITY = "off"  #@param ["off", "low", "mid", "high"]
 SEED = -1  #@param {type:"integer"}
+#@markdown ### 🛡️ 高階卡防燒點數開關：跑完存檔後 5 秒自動釋放 Colab GPU 停止計費
+AUTO_DISCONNECT_WHEN_DONE = False  #@param {type:"boolean"}
 
-import shutil, sys
+import sys, time, torch
 from pathlib import Path
 from IPython.display import Image as _IPyImage, Video as _IPyVideo, display
 
@@ -750,7 +777,19 @@ STUDIO = Path('/content/krea2-persona-studio')
 if str(STUDIO) not in sys.path:
     sys.path.insert(0, str(STUDIO))
 
-from comfy_modular import ComfyClient, create_default_compiler
+from comfy_modular import ComfyClient, create_default_compiler, detect_gpu_tier, resolve_video_quality
+
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 24.0
+gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'GPU'
+tier = detect_gpu_tier(vram_gb, gpu_name)
+video_mp, use_fast_mode = resolve_video_quality(
+    vram_gb,
+    video_quality=VIDEO_QUALITY,
+    custom_mp=float(CUSTOM_MP),
+    fast_mode_setting=FAST_MODE,
+)
+free_between = bool(tier['free_between_stages'])
+print(f"🎯 GPU 分級：{tier['label']} | 影片解析度：{video_mp} MP | fast_mode={use_fast_mode} | 階段切換釋放顯存={free_between}")
 
 COMFY = Path('/content/ComfyUI')
 compiler = create_default_compiler()
@@ -760,43 +799,50 @@ def _progress(info):
     print(f"  [{info['stage']}] step {info['step']}/{info['max_steps']} ({info['progress_pct']}%) | ETA ~{info['eta_sec']}s", flush=True)
 
 try:
-    # Step 1: 用 Krea 2 生人物定妝照並釋放顯存
     loras_found = sorted(p.name for p in (COMFY / 'models' / 'loras').glob('*BEST*.safetensors'))
     char_loras = [{'name': loras_found[0], 'strength': 0.95, 'group': 'character', 'enabled': True}] if loras_found else []
     krea_compiled = compiler.compile({
         'adapter': 'krea2_turbo',
         'task': 't2i',
         'prompt': PORTRAIT_PROMPT,
-        'size': {'aspect': '16:9', 'long_side': 1280},
+        'size': {'aspect': '16:9', 'long_side': 1344 if vram_gb >= 36 else 1280},
         'sampler': {'seed': int(SEED), 'steps': 8},
         'modules': {'loras': char_loras},
         'output': {'filename_prefix': 'Krea2_H3/portrait'},
     })
-    print('📸 階段 1/2：Krea 2 生成定妝照（完成後自動 /free 釋放顯存）...')
-    img_res = client.run_compiled(krea_compiled, out_dir=DATA / 'stage1_images', on_progress=_progress, free_after=True)
+    print('📸 階段 1/2：Krea 2 生成人物定妝照...')
+    img_res = client.run_compiled(krea_compiled, out_dir=DATA / 'stage1_images', on_progress=_progress, free_after=free_between)
     portrait_file = img_res.downloaded_paths[0]
     display(_IPyImage(filename=str(portrait_file), width=480))
 
-    # Step 2: 上傳定妝照並送進 MiniMax H3 生會說話的短片
     uploaded_ref = client.upload_image(portrait_file)
     h3_compiled = compiler.compile({
         'adapter': 'minimax_h3',
         'task': 'ref2va',
         'prompt': VIDEO_PROMPT.replace('\\\\n', '\\n'),
-        'size': {'aspect': '16:9', 'megapixels': 0.4},
+        'size': {'aspect': '16:9', 'megapixels': video_mp},
         'duration_seconds': float(SECONDS),
-        'h3': {'acceleration_profile': H3_PROFILE, 'intensity': ACTION_INTENSITY},
-        'sampler': {'seed': int(SEED), 'fast_mode': True},
+        'h3': {'acceleration_profile': RESOLVED_H3_PROFILE, 'intensity': ACTION_INTENSITY},
+        'sampler': {'seed': int(SEED), 'fast_mode': use_fast_mode},
         'inputs': {'images': [{'comfy_name': uploaded_ref, 'role': 'ref'}]},
         'output': {'filename_prefix': 'Krea2_H3/video'},
     })
-    print(f'🎬 階段 2/2：MiniMax H3 ({H3_PROFILE}) 生成 {SECONDS} 秒影音短片...')
-    vid_res = client.run_compiled(h3_compiled, out_dir=DATA / 'stage2_videos', on_progress=_progress, free_after=True)
+    print(f'🎬 階段 2/2：MiniMax H3 ({RESOLVED_H3_PROFILE}, {video_mp}MP) 生成 {SECONDS} 秒影音短片...')
+    vid_res = client.run_compiled(h3_compiled, out_dir=DATA / 'stage2_videos', on_progress=_progress, free_after=free_between)
     for p in vid_res.downloaded_paths:
         print('✅ 成品影片：', p)
         display(_IPyVideo(filename=str(p), embed=True, width=512))
 finally:
     client.close()
+
+if AUTO_DISCONNECT_WHEN_DONE:
+    print('🛡️ AUTO_DISCONNECT_WHEN_DONE 已開啟：等待 5 秒確保 Drive 寫入完成後自動釋放 GPU...')
+    time.sleep(5)
+    try:
+        from google.colab import runtime
+        runtime.unassign()
+    except Exception as exc:
+        print('ℹ️ 非 Colab 環境或斷線失敗：', exc)
 """
         ),
         _code(

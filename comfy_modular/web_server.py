@@ -137,11 +137,23 @@ class StudioBackend:
         return sorted(p.name for p in self.loras_dir.glob("*.safetensors"))
 
     def status(self) -> Dict[str, Any]:
+        from .gpu_profile import detect_gpu_tier
+
         ok, gpu_msg = self.client.health_check()
+        gpu_tier = None
+        if ok:
+            try:
+                devices = self.client.system_stats().get("devices") or []
+                if devices:
+                    vram_gb = float(devices[0].get("vram_total", 0)) / (1024**3)
+                    gpu_tier = detect_gpu_tier(vram_gb, str(devices[0].get("name") or ""))
+            except Exception:
+                pass
         return {
             "comfy_url": self.comfy_url,
             "comfy_online": ok,
             "gpu": gpu_msg,
+            "gpu_tier": gpu_tier,
             "adapters": self.compiler.list_adapters(),
             "blocks": self.compiler.list_blocks(),
             "loras": self.scan_loras(),
