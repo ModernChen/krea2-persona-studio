@@ -1,12 +1,14 @@
 """LoraStackBlock: dynamic multi-LoRA chaining with group multiplier scaling.
 
-Disabled or zero-strength LoRAs are completely omitted from the graph (zero
-dead nodes), replacing brittle manual bypass/mute wiring.
+Supports both adapter-declared preset LoRAs (via ctx.meta['preset_loras']) and
+user-declared spec['modules']['loras'], plus per-group multipliers and
+`disabled_loras` overrides. Disabled or zero-strength LoRAs are completely
+omitted from the graph (zero dead nodes).
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..context import PipeContext, ref
 from ..graph import ComfyGraph
@@ -19,22 +21,37 @@ class LoraStackBlock:
     stage = "model"
 
     @staticmethod
-    def _active_loras(spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _active_loras(
+        spec: Dict[str, Any],
+        ctx: Optional[PipeContext] = None,
+    ) -> List[Dict[str, Any]]:
         modules = spec.get("modules") or {}
-        raw_loras = modules.get("loras") or []
-        group_mults = modules.get("group_multipliers") or {}
+        preset_loras = (ctx.meta.get("preset_loras") or []) if ctx else []
+        user_loras = modules.get("loras") or []
+
+        preset_mults = (ctx.meta.get("preset_group_multipliers") or {}) if ctx else {}
+        user_mults = modules.get("group_multipliers") or {}
+        group_mults = {**preset_mults, **user_mults}
+
+        disabled_names = {
+            str(n).strip()
+            for n in (modules.get("disabled_loras") or [])
+            if str(n).strip()
+        }
+        strength_overrides = modules.get("lora_overrides") or {}
 
         active: List[Dict[str, Any]] = []
-        for entry in raw_loras:
+        for entry in list(preset_loras) + list(user_loras):
             if not isinstance(entry, dict):
                 continue
             if not entry.get("enabled", True):
                 continue
             lora_name = str(entry.get("name") or "").strip()
-            if not lora_name:
+            if not lora_name or lora_name in disabled_names:
                 continue
 
-            base_strength = float(entry.get("strength", 1.0))
+            raw_strength = strength_overrides.get(lora_name, entry.get("strength", 1.0))
+            base_strength = float(raw_strength)
             group = str(entry.get("group") or "default")
             mult = float(group_mults.get(group, 1.0))
             effective_strength = round(base_strength * mult, 4)
@@ -53,13 +70,22 @@ class LoraStackBlock:
         return active
 
     def is_enabled(self, spec: Dict[str, Any]) -> bool:
-        return len(self._active_loras(spec)) > 0
+        # Actual preset expansion may occur during adapter.build_loaders(); return True
+        # whenever user loras exist OR an adapter may supply preset_loras (checked in apply).
+        modules = spec.get("modules") or {}
+        if modules.get("loras"):
+            return True
+        if str(spec.get("adapter") or "") == "minimax_h3":
+            return True
+        return False
 
     def apply(self, graph: ComfyGraph, ctx: PipeContext, spec: Dict[str, Any]) -> None:
+        active = self._active_loras(spec, ctx)
+        if not active:
+            return
         if ctx.model is None:
             raise ValueError("LoraStackBlock requires ctx.model to be populated first.")
 
-        active = self._active_loras(spec)
         applied_summary: List[Dict[str, Any]] = []
 
         for idx, lora in enumerate(active):

@@ -59,8 +59,10 @@ class WorkflowCompiler:
             if block.stage != stage:
                 continue
             if block.is_enabled(spec):
+                before_keys = set(graph.nodes.keys())
                 block.apply(graph, ctx, spec)
-                applied.append(block.name)
+                if set(graph.nodes.keys()) != before_keys:
+                    applied.append(block.name)
 
     def compile(self, spec: Dict[str, Any]) -> CompiledWorkflow:
         """Compile a TaskSpec dictionary into API JSON (and optionally UI JSON)."""
@@ -83,17 +85,17 @@ class WorkflowCompiler:
 
         # 1. Base loaders (UNET / CLIP / VAE)
         adapter.build_loaders(graph, ctx, spec)
-        # 2. Model-space blocks (e.g., LoRA stack, attention/sigma shift)
+        # 2. Model-space blocks (e.g., LoRA stack)
         self._run_stage_blocks("model", graph, ctx, spec, applied_blocks)
         # 3. Conditioning & initial latent (must create contracted node 'ienc')
         adapter.build_conditioning(graph, ctx, spec)
-        # 4. Pre-sampler blocks (e.g., ControlNet, MotionContext)
+        # 4. Pre-sampler blocks (e.g., Edit, ControlNet, Style, NAG, MotionContext)
         self._run_stage_blocks("pre_sampler", graph, ctx, spec, applied_blocks)
         # 5. Sampling (must create contracted node 'isamp')
         adapter.build_sampler(graph, ctx, spec)
         # 6. Decode latent -> image/audio
         adapter.build_decode(graph, ctx, spec)
-        # 7. Post-decode blocks (e.g., MotionContextTrim, FaceDetailer, Upscale)
+        # 7. Post-decode blocks (e.g., MotionContextTrim, Upscale/Two-Pass)
         self._run_stage_blocks("post_decode", graph, ctx, spec, applied_blocks)
         # 8. Final output (must create contracted node 'isave')
         adapter.build_save(graph, ctx, spec)
@@ -118,26 +120,33 @@ class WorkflowCompiler:
 
 
 def create_default_compiler() -> WorkflowCompiler:
-    """Create a WorkflowCompiler pre-loaded with Krea 2 adapters and Phase 1-3 blocks."""
+    """Create a WorkflowCompiler pre-loaded with Phase 1-4 adapters and blocks."""
     from .adapters.krea2 import Krea2Adapter
+    from .adapters.minimax_h3 import MiniMaxH3Adapter
+    from .adapters.ph3_image import PH3ImageAdapter
     from .blocks.krea2_controlnet import Krea2ControlNetBlock
     from .blocks.krea2_edit import Krea2EditBlock
     from .blocks.krea2_nag import Krea2NAGBlock
     from .blocks.krea2_style import Krea2StyleTransferBlock
     from .blocks.lora_stack import LoraStackBlock
+    from .blocks.motion_context import MotionContextPostBlock, MotionContextPreBlock
     from .blocks.upscale import UpscaleBlock
 
     compiler = WorkflowCompiler()
     compiler.register_adapter(Krea2Adapter(variant="turbo"))
     compiler.register_adapter(Krea2Adapter(variant="raw"))
+    compiler.register_adapter(PH3ImageAdapter())
+    compiler.register_adapter(MiniMaxH3Adapter())
 
     # Stage: model
     compiler.register_block(LoraStackBlock())
-    # Stage: pre_sampler (edit replaces ienc first, then control/style/NAG patch model)
+    # Stage: pre_sampler
     compiler.register_block(Krea2EditBlock())
     compiler.register_block(Krea2ControlNetBlock())
     compiler.register_block(Krea2StyleTransferBlock())
     compiler.register_block(Krea2NAGBlock())
+    compiler.register_block(MotionContextPreBlock())
     # Stage: post_decode
+    compiler.register_block(MotionContextPostBlock())
     compiler.register_block(UpscaleBlock())
     return compiler
