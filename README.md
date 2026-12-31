@@ -33,8 +33,11 @@ krea2-persona-studio/
 │   ├── ui_gradio.py               # Gradio 暗黑工作室網頁 ＋ 內建標準 MCP Server
 │   ├── agent_worker.py            # Colab 背景 AI 代操監聽器（Google Drive 指令佇列 ＋ 遠端關機）
 │   ├── agent_client.py            # AI 端命令列客戶端（Drive 佇列雙軌模式）
-│   ├── colab_cli_client.py        # 免開瀏覽器 Colab GPU 全自動控制器（google-colab-cli ＋ gdrive）
+│   ├── drive_storage.py           # 雙後端 Google Drive 儲存層（Antigravity gdrive CLI ／ Linux VPS rclone）
+│   ├── colab_cli_client.py        # 免開瀏覽器 Colab GPU 全自動控制器（google-colab-cli ＋ 閒置自動關機）
 │   └── cli.py                     # 統一命令列入口（支援 run / setup / infer / ui）
+├── docs/
+│   └── VPS_AGENT_COLAB_GUIDE.md   # 給 Linux VPS ＋ Discord 雲端 Agent 閱讀的完整操作規格書
 ├── notebooks/
 │   ├── Krea2_Runner.ipynb         # 極簡 4-Cell Colab 訓練執行器（自動拉取最新 pipeline/）
 │   └── Krea2_Colab_Inference.ipynb # 一鍵啟動雙軌工作站（手動 Gradio 網頁 ＋ AI 遠端代操）
