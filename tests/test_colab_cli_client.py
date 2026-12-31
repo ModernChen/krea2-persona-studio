@@ -515,6 +515,53 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
             self.assertNotIn("vae.tiling", calls)
             self.assertIn("group_offload:stream=False", calls)
 
+    def test_zimage_t4_nf4_auto_selection_and_fallback(self) -> None:
+        import sys
+        import types
+        from pipeline import infer
+
+        fake_torch = types.SimpleNamespace(
+            bfloat16="bf16",
+            float32="fp32",
+            float8_e4m3fn="fp8",
+            cuda=types.SimpleNamespace(is_bf16_supported=lambda: True),
+            device=lambda x: f"device:{x}",
+        )
+
+        class FakeVAE:
+            def __init__(self) -> None:
+                self.actions: list[str] = []
+
+            def to(self, dev):
+                self.actions.append(f"to:{dev}")
+
+            def enable_tiling(self):
+                self.actions.append("tiling")
+
+        class FakePipe:
+            def __init__(self) -> None:
+                self.vae = FakeVAE()
+
+        fake_pipe = FakePipe()
+        with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
+            infer, "detect_gpu", return_value=("Tesla T4", 14.6, False)
+        ), patch.object(
+            infer, "_build_bnb_nf4_quant_config", return_value="FAKE_NF4_CFG"
+        ) as mock_qcfg, patch.object(
+            infer, "_load_diffusers_pipeline", return_value=fake_pipe
+        ) as mock_load:
+            gen = infer.Krea2Generator(model="z-image-turbo")
+            self.assertEqual(gen.memory_mode, "bnb_nf4_4bit_full_gpu")
+            self.assertEqual(gen.gen_device, "cuda")
+            mock_qcfg.assert_called_once_with(("transformer", "text_encoder"), "bf16")
+            mock_load.assert_called_once_with(
+                "Tongyi-MAI/Z-Image-Turbo",
+                "ZImagePipeline",
+                "bf16",
+                quantization_config="FAKE_NF4_CFG",
+            )
+            self.assertEqual(fake_pipe.vae.actions, ["to:cuda", "tiling"])
+
 
 if __name__ == "__main__":
     unittest.main()
