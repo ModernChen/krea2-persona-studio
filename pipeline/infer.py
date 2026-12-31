@@ -185,7 +185,8 @@ class Krea2Generator:
 
         gpu_name, vram_gb, is_high_vram = detect_gpu()
         self.is_high_vram = is_high_vram
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        cc_major = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
+        dtype = torch.bfloat16 if (cc_major >= 8 and torch.cuda.is_bf16_supported()) else torch.float16
 
         print(f"⬇️ 載入 {self.repo_id}（{self.pipeline_class} | GPU: {gpu_name}, {vram_gb:.1f} GB, dtype={dtype}）...")
         self.pipe = _load_diffusers_pipeline(self.repo_id, self.pipeline_class, dtype)

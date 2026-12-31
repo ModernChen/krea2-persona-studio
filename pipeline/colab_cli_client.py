@@ -878,6 +878,9 @@ print({_BOOTSTRAP_PREFIX!r} + json.dumps({{
     out = colab_exec_python(session, code, timeout=0)
     info = _extract_marked_json(out, _BOOTSTRAP_PREFIX)
     info["hf_token_synced"] = has_token
+    if info.get("installed_now"):
+        run_colab(["restart-kernel", "-s", session], check=False)
+        info["kernel_restarted"] = True
     return info
 
 
