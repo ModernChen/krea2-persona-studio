@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from comfy_modular import detect_gpu_tier, resolve_video_quality
+from comfy_modular import detect_gpu_tier, resolve_h3_backend, resolve_tela_quant, resolve_video_quality
 
 
 class TestGPUProfile(unittest.TestCase):
@@ -39,6 +39,33 @@ class TestGPUProfile(unittest.TestCase):
         # Manual overrides
         self.assertEqual(resolve_video_quality(24.0, video_quality="720p (0.9MP)", fast_mode_setting="normal"), (0.9, False))
         self.assertEqual(resolve_video_quality(80.0, video_quality="custom", custom_mp=1.2, fast_mode_setting="fast"), (1.2, True))
+
+    def test_resolve_h3_backend_auto_and_guards(self) -> None:
+        # L4 (sm_89) and G4 (sm_120) auto-select Tela
+        self.assertEqual(resolve_h3_backend((8, 9), "auto")["backend"], "tela")
+        self.assertEqual(resolve_h3_backend((12, 0), "auto")["backend"], "tela")
+        self.assertEqual(resolve_h3_backend((8, 6), "auto")["backend"], "tela")
+
+        # A100 (sm_80), H100 (sm_90), T4 (sm_75) safely fall back to ComfyUI on auto
+        self.assertEqual(resolve_h3_backend((8, 0), "auto")["backend"], "comfyui")
+        self.assertEqual(resolve_h3_backend((9, 0), "auto")["backend"], "comfyui")
+        self.assertEqual(resolve_h3_backend((7, 5), "auto")["backend"], "comfyui")
+
+        # Explicit comfyui always wins even on L4
+        self.assertEqual(resolve_h3_backend((8, 9), "comfyui")["backend"], "comfyui")
+
+        # Explicit tela on unsupported A100/H100 raises ValueError
+        with self.assertRaises(ValueError):
+            resolve_h3_backend((8, 0), "tela")
+        with self.assertRaises(ValueError):
+            resolve_h3_backend((9, 0), "tela")
+
+    def test_resolve_tela_quant(self) -> None:
+        self.assertEqual(resolve_tela_quant((8, 9), "auto"), "int4")
+        self.assertEqual(resolve_tela_quant((12, 0), "auto"), "nvfp4")
+        self.assertEqual(resolve_tela_quant((8, 9), "int8"), "int8")
+        with self.assertRaises(ValueError):
+            resolve_tela_quant((8, 9), "nvfp4")
 
 
 if __name__ == "__main__":

@@ -1611,6 +1611,299 @@ print({_RESULT_PREFIX!r} + json.dumps({{
 
 
 # ---------------------------------------------------------------------------
+# Zero-browser Tela (sfumato-ai/tela) MiniMax-H3 + Plato Keys Video Runner
+# ---------------------------------------------------------------------------
+
+
+def validate_tela_gpu(gpu: Optional[str]) -> str:
+    """Validate GPU for zero-browser Tela runs before allocating any paid Colab VM."""
+    from comfy_modular.gpu_profile import TELA_SUPPORTED_COLAB_GPUS
+
+    if gpu is None or not str(gpu).strip():
+        return "L4"
+    norm = normalize_gpu(gpu)
+    if norm is None:
+        raise ValueError(
+            f"Tela 需要 CUDA GPU（Colab {', '.join(TELA_SUPPORTED_COLAB_GPUS)}），不支援 --gpu {gpu!r}。"
+        )
+    if norm not in TELA_SUPPORTED_COLAB_GPUS:
+        raise ValueError(
+            f"Tela 預編譯引擎僅支援 Colab {', '.join(TELA_SUPPORTED_COLAB_GPUS)} "
+            f"（sm_89 / sm_120）；不支援 --gpu {norm}（A100 sm_80 與 H100 sm_90 官方不支援，T4 sm_75 無預編譯檔）。"
+            "請改用 --gpu L4 或 --gpu G4，或在 A100/H100 上使用 Krea2_H3_Studio.ipynb（ComfyUI 後端）。"
+        )
+    return norm
+
+
+def bootstrap_tela_env(
+    session: str,
+    *,
+    quant: str = "auto",
+    plato_key: str = "4b",
+    tela_version: str = "0.6.3",
+    repo_url: str = DEFAULT_REPO_URL,
+    repo_branch: Optional[str] = None,
+    hf_token: str = "",
+    storage: Optional[DriveStorage] = None,
+) -> Dict[str, Any]:
+    """Install single-binary sfumato-ai/tela + H3/Plato Key weights on Colab L4/G4 (zero ComfyUI)."""
+    branch = (repo_branch or os.environ.get("KREA2_REPO_BRANCH") or "main").strip()
+    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage)
+    code = f"""
+import importlib.util, json, os, shutil, subprocess, sys
+from pathlib import Path
+
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+if os.path.isfile("/content/.hf_token"):
+    tok = open("/content/.hf_token", "r", encoding="utf-8").read().strip()
+    if tok:
+        os.environ["HF_TOKEN"] = tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+
+repo_dir = "/content/krea2-persona-studio"
+if os.path.isdir(os.path.join(repo_dir, ".git")):
+    subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=False)
+else:
+    subprocess.run(["git", "clone", "--depth=1", "--branch", {branch!r}, {repo_url!r}, repo_dir], check=True)
+if repo_dir not in sys.path:
+    sys.path.insert(0, repo_dir)
+
+import torch
+if not torch.cuda.is_available():
+    raise RuntimeError("Colab 執行階段沒有 CUDA GPU。")
+gpu_name = torch.cuda.get_device_name(0)
+cap = torch.cuda.get_device_capability(0)
+vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
+
+from comfy_modular import resolve_h3_backend, resolve_tela_quant
+from comfy_modular.tela_client import (
+    PLATO_KEY_PRESETS,
+    TELA_DIT_SPECS,
+    TELA_FULL_TEXT_ENCODER_32B,
+    TELA_SHARED_H3_FILES,
+    parse_tela_doctor_json,
+)
+
+backend_info = resolve_h3_backend(cap, "tela")
+resolved_quant = resolve_tela_quant(cap, {quant!r})
+resolved_plato = {plato_key!r} if {plato_key!r} in PLATO_KEY_PRESETS else "off"
+
+tela_bin = str(Path.home() / ".local" / "bin" / "tela")
+if not Path(tela_bin).is_file() and not shutil.which("tela"):
+    env_inst = os.environ.copy()
+    env_inst["TELA_VERSION"] = {tela_version!r}
+    subprocess.run(
+        ["bash", "-lc", "curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh"],
+        check=True,
+        env=env_inst,
+    )
+if shutil.which("tela"):
+    tela_bin = shutil.which("tela") or tela_bin
+
+if importlib.util.find_spec("huggingface_hub") is None or importlib.util.find_spec("hf_transfer") is None:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_transfer"], check=True)
+
+from huggingface_hub import hf_hub_download
+
+models_root = Path("/content/tela_models")
+hf_tmp = Path("/content/hf_tmp_tela")
+files = []
+dit = TELA_DIT_SPECS[resolved_quant]
+files.append((dit["repo_id"], dit["hf_path"], dit["subfolder"], "model"))
+for r_id, h_path, sub in TELA_SHARED_H3_FILES:
+    files.append((r_id, h_path, sub, "model"))
+if resolved_plato in PLATO_KEY_PRESETS:
+    pk = PLATO_KEY_PRESETS[resolved_plato]
+    files.append((pk["key_repo_id"], pk["key_hf_path"], "plato_keys", pk["key_repo_type"]))
+    files.append((pk["encoder_repo_id"], pk["encoder_hf_path"], "text_encoders", pk["encoder_repo_type"]))
+else:
+    files.append((
+        TELA_FULL_TEXT_ENCODER_32B["repo_id"],
+        TELA_FULL_TEXT_ENCODER_32B["hf_path"],
+        TELA_FULL_TEXT_ENCODER_32B["subfolder"],
+        "model",
+    ))
+
+for r_id, h_path, sub, r_type in files:
+    target = models_root / sub / Path(h_path).name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.is_file():
+        got = Path(hf_hub_download(repo_id=r_id, filename=h_path, repo_type=r_type, local_dir=str(hf_tmp)))
+        shutil.move(str(got), str(target))
+        shutil.rmtree(hf_tmp, ignore_errors=True)
+
+os.environ["TELA_MODELS"] = str(models_root)
+doc_proc = subprocess.run([tela_bin, "doctor", "--json", "--models", str(models_root)], capture_output=True, text=True, check=False)
+doctor = parse_tela_doctor_json(doc_proc.stdout)
+
+print({_BOOT_PREFIX!r} + json.dumps({{
+    "ready": True,
+    "engine": "tela",
+    "tela_bin": tela_bin,
+    "tela_version": {tela_version!r},
+    "models_dir": str(models_root),
+    "gpu_name": gpu_name,
+    "compute_capability": list(cap),
+    "vram_gb": vram_gb,
+    "quant": resolved_quant,
+    "plato_key": resolved_plato,
+    "has_hf_token": {has_token!r},
+    "doctor": doctor,
+}}))
+"""
+    stdout = colab_exec_python(session, code, timeout=0)
+    return _extract_marked_json(stdout, _BOOT_PREFIX)
+
+
+def cmd_tela_video(
+    *,
+    prompt: str,
+    ref_image: str = "",
+    session: str = DEFAULT_SESSION,
+    gpu: Optional[str] = "L4",
+    high_mem: bool = False,
+    seconds: float = 8.0,
+    size: str = "832x480",
+    quant: str = "auto",
+    plato_key: str = "4b",
+    steps: int = 6,
+    seed: int = -1,
+    upscaler: str = "none",
+    tela_version: str = "0.6.3",
+    prefix: str = "tela_h3",
+    upload_to_drive: bool = True,
+    save_local_dir: str = "",
+    auto_stop: bool = False,
+    idle_stop_minutes: Optional[int] = None,
+    drive_backend: Optional[str] = None,
+    rclone_remote: Optional[str] = None,
+    repo_url: str = DEFAULT_REPO_URL,
+) -> Dict[str, Any]:
+    """Zero-browser MiniMax-H3 video+audio generation on Colab L4/G4 via sfumato-ai/tela + Plato Keys."""
+    norm_gpu = validate_tela_gpu(gpu)
+    storage = get_drive_storage(drive_backend, rclone_remote=rclone_remote)
+    effective_local_dir = (save_local_dir or os.environ.get("KREA2_DEFAULT_OUTPUT_DIR") or "").strip()
+    job_id = f"tela_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    sess_info = ensure_session(session, gpu=norm_gpu, high_mem=high_mem)
+
+    try:
+        boot_info = bootstrap_tela_env(
+            session,
+            quant=quant,
+            plato_key=plato_key,
+            tela_version=tela_version,
+            repo_url=repo_url,
+            storage=storage,
+        )
+
+        remote_ref_images: List[str] = []
+        cleaned_ref = (ref_image or "").strip()
+        if cleaned_ref:
+            if cleaned_ref.startswith("/content/"):
+                remote_ref_images.append(cleaned_ref)
+            elif os.path.isfile(cleaned_ref):
+                remote_ref = f"/content/tela_refs/{os.path.basename(cleaned_ref)}"
+                upload_file_to_colab(session, cleaned_ref, remote_ref)
+                remote_ref_images.append(remote_ref)
+            else:
+                raise FileNotFoundError(f"找不到參考圖片：{cleaned_ref}")
+
+        resolved_quant = str(boot_info.get("quant") or "int4")
+        resolved_plato = str(boot_info.get("plato_key") or "off")
+        remote_out = f"/content/tela_out/{job_id}/{prefix}_{job_id}.mp4"
+
+        render_code = f"""
+import json, os, sys, time
+from pathlib import Path
+if "/content/krea2-persona-studio" not in sys.path:
+    sys.path.insert(0, "/content/krea2-persona-studio")
+
+from comfy_modular.tela_client import PLATO_KEY_PRESETS, run_tela_render_cli
+
+pk_file = ""
+te_file = ""
+if {resolved_plato!r} in PLATO_KEY_PRESETS:
+    pk = PLATO_KEY_PRESETS[{resolved_plato!r}]
+    pk_file = pk["key_filename"]
+    te_file = pk["encoder_filename"]
+
+t0 = time.time()
+out_path = run_tela_render_cli(
+    prompt={prompt!r},
+    out_path={remote_out!r},
+    tela_bin={boot_info["tela_bin"]!r},
+    ref_images={remote_ref_images!r},
+    seconds={float(seconds)!r},
+    size={str(size)!r},
+    quant={resolved_quant!r},
+    steps={int(steps)!r},
+    seed={int(seed)!r},
+    plato_key=pk_file,
+    text_encoder=te_file,
+    upscaler={str(upscaler)!r},
+    models_dir={boot_info["models_dir"]!r},
+)
+elapsed = round(time.time() - t0, 2)
+print({_RESULT_PREFIX!r} + json.dumps({{
+    "status": "done",
+    "job_id": {job_id!r},
+    "remote_path": str(out_path),
+    "filename": out_path.name,
+    "size_bytes": out_path.stat().st_size,
+    "elapsed_sec": elapsed,
+}}, ensure_ascii=False))
+"""
+        stdout = colab_exec_python(session, render_code, timeout=0)
+        res = _extract_marked_json(stdout, _RESULT_PREFIX)
+
+        if effective_local_dir:
+            os.makedirs(effective_local_dir, exist_ok=True)
+            local_mp4 = os.path.join(effective_local_dir, res["filename"])
+            download_file_from_colab(session, res["remote_path"], local_mp4)
+            drive_dest = storage.upload_generated_file(local_mp4) if upload_to_drive else ""
+            local_saved = local_mp4
+        else:
+            tmp_dir = tempfile.mkdtemp(prefix="tela_dl_")
+            try:
+                local_mp4 = os.path.join(tmp_dir, res["filename"])
+                download_file_from_colab(session, res["remote_path"], local_mp4)
+                drive_dest = storage.upload_generated_file(local_mp4) if upload_to_drive else ""
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            local_saved = ""
+
+        idle_mins = _default_idle_stop_minutes() if idle_stop_minutes is None else int(idle_stop_minutes)
+        watchdog = {"armed": False, "reason": "auto_stop"} if auto_stop else arm_idle_watchdog(session, idle_mins)
+
+        out: Dict[str, Any] = {
+            "status": "done",
+            "engine": "tela",
+            "session": session,
+            "session_created": sess_info["created"],
+            "gpu_name": boot_info.get("gpu_name"),
+            "vram_gb": boot_info.get("vram_gb"),
+            "quant": resolved_quant,
+            "plato_key": resolved_plato,
+            "size": size,
+            "seconds": float(seconds),
+            "elapsed_sec": res["elapsed_sec"],
+            "filename": res["filename"],
+            "size_bytes": res["size_bytes"],
+            "drive_backend": storage.backend_name,
+            "drive_dest": drive_dest,
+            "generated_folder_url": storage.generated_folder_url() if upload_to_drive else "",
+            "auto_stopped": auto_stop,
+            "idle_watchdog": watchdog,
+        }
+        if local_saved:
+            out["local_path"] = local_saved
+        return out
+    finally:
+        if auto_stop:
+            cmd_stop(session=session)
+
+
+# ---------------------------------------------------------------------------
 # Headless OAuth2 helpers (for fresh Antigravity Remote VMs)
 # ---------------------------------------------------------------------------
 
@@ -1801,6 +2094,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_att.add_argument("--endpoint", default="", help="Optional server endpoint ID from `colab sessions`")
     p_att.add_argument("--gpu", default="", help="Optional accelerator filter (e.g. L4, A100)")
 
+    p_tv = sub.add_parser(
+        "tela-video",
+        help="Zero-browser MiniMax-H3 video+audio via sfumato-ai/tela + Plato Keys on Colab L4/G4 (zero ComfyUI)",
+    )
+    p_tv.add_argument("--prompt", required=True, help="MiniMax-H3 structured prompt")
+    p_tv.add_argument("--ref-image", default="", help="Optional local or /content/... reference portrait image")
+    p_tv.add_argument("-s", "--session", default=DEFAULT_SESSION)
+    p_tv.add_argument("--gpu", default="L4", help="L4 | G4 (A100/H100/T4 rejected before allocation)")
+    p_tv.add_argument("--high-mem", action="store_true")
+    p_tv.add_argument("--seconds", type=float, default=8.0)
+    p_tv.add_argument("--size", default="832x480", help="WxH multiple of 32 (e.g. 832x480, 1280x704)")
+    p_tv.add_argument("--quant", default="auto", choices=["auto", "int4", "int8", "nvfp4"])
+    p_tv.add_argument("--plato-key", default="4b", choices=["off", "4b", "8b"])
+    p_tv.add_argument("--steps", type=int, default=6)
+    p_tv.add_argument("--seed", type=int, default=-1)
+    p_tv.add_argument("--upscaler", default="none", choices=["none", "relayvsr", "seedvr2"])
+    p_tv.add_argument("--tela-version", default="0.6.3")
+    p_tv.add_argument("--prefix", default="tela_h3")
+    p_tv.add_argument("--no-drive-upload", action="store_true")
+    p_tv.add_argument("--save-local", default="", help="Local folder to keep downloaded MP4")
+    p_tv.add_argument("--auto-stop", action="store_true", help="Automatically stop Colab VM immediately when done")
+    p_tv.add_argument("--idle-stop-minutes", type=int, default=None)
+    p_tv.add_argument("--repo-url", default=DEFAULT_REPO_URL)
+
     p_stop = sub.add_parser("stop", help="Stop Colab session and verify 0 active assignments")
     p_stop.add_argument("-s", "--session", default=DEFAULT_SESSION)
     p_stop.add_argument("--all", action="store_true", dest="stop_all")
@@ -1888,6 +2205,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             session=args.session,
             endpoint=args.endpoint,
             accelerator=args.gpu or None,
+        )
+    elif args.command == "tela-video":
+        out = cmd_tela_video(
+            prompt=args.prompt,
+            ref_image=args.ref_image,
+            session=args.session,
+            gpu=args.gpu,
+            high_mem=args.high_mem,
+            seconds=args.seconds,
+            size=args.size,
+            quant=args.quant,
+            plato_key=args.plato_key,
+            steps=args.steps,
+            seed=args.seed,
+            upscaler=args.upscaler,
+            tela_version=args.tela_version,
+            prefix=args.prefix,
+            upload_to_drive=not args.no_drive_upload,
+            save_local_dir=args.save_local,
+            auto_stop=args.auto_stop,
+            idle_stop_minutes=args.idle_stop_minutes,
+            drive_backend=args.drive_backend,
+            rclone_remote=args.rclone_remote,
+            repo_url=args.repo_url,
         )
     elif args.command == "stop":
         out = cmd_stop(session=args.session, stop_all=args.stop_all)
