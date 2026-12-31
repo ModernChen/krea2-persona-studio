@@ -1,0 +1,1460 @@
+"""Zero-browser Google Colab GPU controller powered by official `google-colab-cli` + `gdrive` CLI.
+
+Enables phone / remote-agent / headless operation of Krea 2 image generation and LoRA training
+without opening the Colab web UI or clicking `drive.mount()`:
+
+- Automatically provisions (`colab new --gpu L4|A100`), reuses warm Jupyter kernels (keeping
+  loaded Krea 2 models in VRAM across consecutive prompts), and cleanly terminates runtimes
+  (`colab stop`) to avoid wasting Compute Units.
+- Bridges Google Drive (`Krea2_AutoPipeline/`) and the Colab VM via `gdrive` + chunked
+  `colab upload` / `colab download` (handling large 200MB+ LoRA `.safetensors` safely with
+  SHA-256 verification).
+- Keeps `HF_TOKEN` out of command arguments and Colab CLI history by transferring it via a
+  mode-0600 file to `/content/.hf_token`.
+
+Usage:
+  python3 -m pipeline.colab_cli_client status
+  python3 -m pipeline.colab_cli_client list-loras
+  python3 -m pipeline.colab_cli_client up --gpu L4 --session krea2
+  python3 -m pipeline.colab_cli_client generate --prompt "..." --gpu L4 --resolution 896x1152 --num-images 2
+  python3 -m pipeline.colab_cli_client train --project anna_v1 --trigger annk2 --gpu A100 --auto-stop
+  python3 -m pipeline.colab_cli_client stop --session krea2
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from .agent_client import (
+    ROOT_FOLDER_NAME,
+    _ensure_folder,
+    _extract_items,
+    _find_child,
+    _run_gdrive,
+)
+
+DEFAULT_SESSION = "krea2"
+DEFAULT_REPO_URL = "https://github.com/ModernChen/krea2-persona-studio.git"
+VALID_GPUS = ("T4", "L4", "G4", "A100", "H100")
+CHUNK_THRESHOLD_BYTES = 20 * 1024 * 1024  # 20 MiB
+CHUNK_SIZE_BYTES = 16 * 1024 * 1024       # 16 MiB
+LORA_CACHE_DIR = "/tmp/krea2_lora_cache"
+OAUTH_STATE_PATH = os.path.expanduser("~/.config/colab-cli/oauth_pending.json")
+LEGACY_TOKEN_PATH = os.path.expanduser("~/.config/colab-cli/token.json")
+
+_RESULT_PREFIX = "__KREA2_RESULT__:"
+_BOOTSTRAP_PREFIX = "__KREA2_BOOTSTRAP__:"
+_PROBE_PREFIX = "__KREA2_PROBE__:"
+
+
+def find_colab_bin() -> str:
+    """Locate the `colab` CLI executable."""
+    override = (os.environ.get("COLAB_CLI_BIN") or "").strip()
+    if override and os.path.isfile(override):
+        return override
+    on_path = shutil.which("colab")
+    if on_path:
+        return on_path
+    local_bin = os.path.expanduser("~/.local/bin/colab")
+    if os.path.isfile(local_bin):
+        return local_bin
+    raise FileNotFoundError(
+        "找不到 `colab` 指令！請先安裝：uv tool install google-colab-cli"
+    )
+
+
+def find_colab_python() -> str:
+    """Locate the Python interpreter belonging to the `google-colab-cli` installation."""
+    uv_py = os.path.expanduser("~/.local/share/uv/tools/google-colab-cli/bin/python")
+    if os.path.isfile(uv_py):
+        return uv_py
+    try:
+        colab_bin = find_colab_bin()
+        sibling = os.path.join(os.path.dirname(os.path.realpath(colab_bin)), "python")
+        if os.path.isfile(sibling):
+            return sibling
+    except FileNotFoundError:
+        pass
+    return sys.executable
+
+
+def _strip_keyring_warnings(text: str) -> str:
+    """Remove repetitive headless-Linux keyring warnings from colab CLI output."""
+    lines: List[str] = []
+    for line in (text or "").splitlines():
+        if line.startswith("Warning: Could not read the OAuth token from the OS keyring"):
+            continue
+        if line.startswith("Warning: Could not save the OAuth token to the OS keyring"):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def normalize_gpu(gpu: Optional[str]) -> Optional[str]:
+    """Validate and normalize `--gpu` value (None / 'cpu' / 'none' -> CPU runtime)."""
+    if gpu is None:
+        return None
+    cleaned = gpu.strip().upper()
+    if cleaned in ("", "NONE", "CPU"):
+        return None
+    if cleaned not in VALID_GPUS:
+        raise ValueError(
+            f"不支援的 GPU 型號：{gpu!r}。支援清單：{', '.join(VALID_GPUS)}（或留空／CPU）"
+        )
+    return cleaned
+
+
+def run_colab(
+    args: List[str],
+    *,
+    stdin_text: Optional[str] = None,
+    check: bool = True,
+    timeout: Optional[int] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a `colab` CLI command and return the CompletedProcess."""
+    colab_bin = find_colab_bin()
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(
+        [colab_bin, *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+    if check and proc.returncode != 0:
+        err = _strip_keyring_warnings(proc.stderr)
+        out = _strip_keyring_warnings(proc.stdout)
+        detail = "\n".join(p for p in (err, out) if p).strip()
+        raise RuntimeError(
+            f"colab {' '.join(args)} 執行失敗 (exit {proc.returncode}): {detail}"
+        )
+    return proc
+
+
+def _extract_marked_json(stdout: str, prefix: str) -> Dict[str, Any]:
+    """Extract the last JSON object printed after `prefix` in stdout."""
+    for line in reversed((stdout or "").splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            raw = stripped[len(prefix):].strip()
+            return json.loads(raw)
+    raise RuntimeError(
+        f"無法從 Colab 輸出解析 {prefix} 標記。原始輸出尾端：\n{(stdout or '')[-1200:]}"
+    )
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Auth & status inspection
+# ---------------------------------------------------------------------------
+
+
+def parse_whoami(output: str) -> Dict[str, Any]:
+    cleaned = _strip_keyring_warnings(output)
+    info: Dict[str, Any] = {"authenticated": False, "email": "", "expires_in": "", "scopes": []}
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if s.startswith("Email:"):
+            info["email"] = s.split(":", 1)[1].strip()
+            info["authenticated"] = bool(info["email"])
+        elif s.startswith("Expires in:"):
+            info["expires_in"] = s.split(":", 1)[1].strip()
+        elif s.startswith("- "):
+            info["scopes"].append(s[2:].strip())
+    return info
+
+
+def parse_usage(output: str) -> Dict[str, Any]:
+    cleaned = _strip_keyring_warnings(output)
+    res: Dict[str, Any] = {
+        "balance_cu": None,
+        "usage_rate_per_hr": None,
+        "active_assignments": 0,
+        "raw": cleaned,
+    }
+    m_bal = re.search(r"Current balance:\s*([0-9.]+)", cleaned)
+    if m_bal:
+        res["balance_cu"] = float(m_bal.group(1))
+    m_rate = re.search(r"Usage rate:\s*([0-9.]+)", cleaned)
+    if m_rate:
+        res["usage_rate_per_hr"] = float(m_rate.group(1))
+    m_act = re.search(r"Active assignments:\s*(\d+)", cleaned)
+    if m_act:
+        res["active_assignments"] = int(m_act.group(1))
+    return res
+
+
+def parse_sessions(output: str) -> List[Dict[str, str]]:
+    """Parse `colab sessions` tabular/line output into structured entries."""
+    cleaned = _strip_keyring_warnings(output)
+    if not cleaned or "No active sessions" in cleaned:
+        return []
+    entries: List[Dict[str, str]] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("[colab]") or line.startswith("---") or line.startswith("==="):
+            continue
+        # Skip table headers like "Session  Hardware  Endpoint" or box borders
+        if set(line) <= set("─│┌┐└┘├┤┬┴┼-+|= "):
+            continue
+        lower = line.lower()
+        if ("session" in lower or "name" in lower) and ("endpoint" in lower or "hardware" in lower or "accelerator" in lower):
+            continue
+        # Strip rich table vertical bars if present
+        if "│" in line:
+            cols = [c.strip() for c in line.strip("│ ").split("│") if c.strip()]
+        else:
+            cols = re.split(r"\s{2,}", line)
+        if not cols:
+            continue
+        name = cols[0].lstrip("* ").strip()
+        if not name or name.startswith("Active sessions"):
+            continue
+        entries.append(
+            {
+                "name": name,
+                "raw": line,
+                "columns": " | ".join(cols),
+            }
+        )
+    return entries
+
+
+def get_local_sessions_json() -> Dict[str, Any]:
+    path = os.path.expanduser("~/.config/colab-cli/sessions.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def is_session_active(session: str) -> bool:
+    """Sync with Colab backend via `colab sessions` and check if `session` is live."""
+    proc = run_colab(["sessions"], check=False)
+    if proc.returncode != 0:
+        return False
+    # `colab sessions` auto-prunes stale entries in ~/.config/colab-cli/sessions.json
+    local_sessions = get_local_sessions_json()
+    if session in local_sessions:
+        return True
+    parsed = parse_sessions(proc.stdout)
+    return any(item.get("name") == session for item in parsed)
+
+
+# ---------------------------------------------------------------------------
+# Drive helpers (LoRAs, HF_TOKEN, output folders)
+# ---------------------------------------------------------------------------
+
+
+def resolve_drive_root(*, create: bool = False) -> Dict[str, str]:
+    """Return Drive IDs for Krea2_AutoPipeline and key subfolders."""
+    if create:
+        root_id = _ensure_folder(None, ROOT_FOLDER_NAME)
+        generated_id = _ensure_folder(root_id, "generated")
+        outputs_id = _ensure_folder(root_id, "outputs")
+        input_photos_id = _ensure_folder(root_id, "input_photos")
+    else:
+        root = _find_child(None, ROOT_FOLDER_NAME, folders_only=True)
+        if not root:
+            return {"root_id": "", "generated_id": "", "outputs_id": "", "input_photos_id": ""}
+        root_id = str(root["id"])
+        gen = _find_child(root_id, "generated", folders_only=True)
+        out = _find_child(root_id, "outputs", folders_only=True)
+        inp = _find_child(root_id, "input_photos", folders_only=True)
+        generated_id = str(gen["id"]) if gen else ""
+        outputs_id = str(out["id"]) if out else ""
+        input_photos_id = str(inp["id"]) if inp else ""
+
+    return {
+        "root_id": root_id,
+        "generated_id": generated_id,
+        "outputs_id": outputs_id,
+        "input_photos_id": input_photos_id,
+        "generated_folder_url": (
+            f"https://drive.google.com/drive/folders/{generated_id}" if generated_id else ""
+        ),
+    }
+
+
+def list_drive_loras() -> List[Dict[str, Any]]:
+    """Discover trained LoRA `.safetensors` files stored in Google Drive (works even when Colab is offline)."""
+    folders = resolve_drive_root(create=False)
+    root_id = folders.get("root_id")
+    if not root_id:
+        return []
+
+    loras: List[Dict[str, Any]] = []
+
+    # 1. Scan Krea2_AutoPipeline/outputs/<project>/BEST_LORA/*.safetensors
+    outputs_id = folders.get("outputs_id")
+    if outputs_id:
+        projects = _extract_items(_run_gdrive(["readonly", "ls", outputs_id, "--max", "100", "--json"]))
+        for proj in projects:
+            if proj.get("mimeType") != "application/vnd.google-apps.folder":
+                continue
+            proj_name = str(proj.get("name") or "")
+            proj_id = str(proj.get("id") or "")
+            if not proj_id:
+                continue
+
+            trigger_word = ""
+            subject = ""
+            cfg_file = _find_child(proj_id, "config.json", folders_only=False)
+            if cfg_file and cfg_file.get("id"):
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+                        tmp_cfg = tf.name
+                    try:
+                        _run_gdrive(["readonly", "download", str(cfg_file["id"]), "--out", tmp_cfg])
+                        with open(tmp_cfg, "r", encoding="utf-8") as f:
+                            cfg_data = json.load(f)
+                        trigger_word = str(cfg_data.get("trigger_word") or "")
+                        subject = str(cfg_data.get("gender_or_subject") or "")
+                    finally:
+                        if os.path.exists(tmp_cfg):
+                            os.remove(tmp_cfg)
+                except Exception:
+                    pass
+
+            best_dir = _find_child(proj_id, "BEST_LORA", folders_only=True)
+            if best_dir and best_dir.get("id"):
+                files = _extract_items(
+                    _run_gdrive(["readonly", "ls", str(best_dir["id"]), "--max", "50", "--json"])
+                )
+                for fitem in files:
+                    fname = str(fitem.get("name") or "")
+                    if fname.endswith(".safetensors"):
+                        loras.append(
+                            {
+                                "project": proj_name,
+                                "filename": fname,
+                                "file_id": str(fitem.get("id") or ""),
+                                "size": int(fitem.get("size") or 0),
+                                "trigger_word": trigger_word,
+                                "subject": subject,
+                                "source": f"{ROOT_FOLDER_NAME}/outputs/{proj_name}/BEST_LORA/{fname}",
+                            }
+                        )
+
+    # 2. Scan optional Krea2_AutoPipeline/loras/*.safetensors
+    loras_dir = _find_child(root_id, "loras", folders_only=True)
+    if loras_dir and loras_dir.get("id"):
+        files = _extract_items(
+            _run_gdrive(["readonly", "ls", str(loras_dir["id"]), "--max", "100", "--json"])
+        )
+        for fitem in files:
+            fname = str(fitem.get("name") or "")
+            if fname.endswith(".safetensors"):
+                loras.append(
+                    {
+                        "project": os.path.splitext(fname)[0],
+                        "filename": fname,
+                        "file_id": str(fitem.get("id") or ""),
+                        "size": int(fitem.get("size") or 0),
+                        "trigger_word": "",
+                        "subject": "",
+                        "source": f"{ROOT_FOLDER_NAME}/loras/{fname}",
+                    }
+                )
+
+    return loras
+
+
+def resolve_hf_token(explicit: str = "") -> str:
+    """Resolve Hugging Face token from explicit arg -> env -> local cache -> Drive `.hf_token`."""
+    for candidate in (
+        explicit,
+        os.environ.get("HF_TOKEN") or "",
+        os.environ.get("HUGGING_FACE_HUB_TOKEN") or "",
+    ):
+        val = candidate.strip()
+        if val:
+            return val
+
+    local_cache = os.path.expanduser("~/.cache/huggingface/token")
+    if os.path.isfile(local_cache):
+        try:
+            val = open(local_cache, "r", encoding="utf-8").read().strip()
+            if val:
+                return val
+        except Exception:
+            pass
+
+    # Fallback: private cache stored by Krea2_Colab_Inference.ipynb in Krea2_AutoPipeline/.hf_token
+    try:
+        folders = resolve_drive_root(create=False)
+        root_id = folders.get("root_id")
+        if root_id:
+            tok_file = _find_child(root_id, ".hf_token", folders_only=False)
+            if tok_file and tok_file.get("id"):
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tmp_path = tf.name
+                try:
+                    _run_gdrive(["readonly", "download", str(tok_file["id"]), "--out", tmp_path])
+                    val = open(tmp_path, "r", encoding="utf-8").read().strip()
+                    if val:
+                        return val
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+    except Exception:
+        pass
+
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Remote Colab exec & chunk-safe file transfer
+# ---------------------------------------------------------------------------
+
+
+def colab_exec_python(session: str, code: str, *, timeout: int = 0) -> str:
+    """Execute Python code on the Colab kernel using a temp `.py` file with `--timeout`."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", encoding="utf-8", delete=False) as tf:
+        tf.write(code)
+        script_path = tf.name
+    try:
+        proc = run_colab(
+            ["exec", "-s", session, "--timeout", str(timeout), "-f", script_path],
+            check=True,
+        )
+        return proc.stdout
+    finally:
+        if os.path.exists(script_path):
+            os.remove(script_path)
+
+
+def upload_file_to_colab(session: str, local_path: str, remote_path: str) -> Dict[str, Any]:
+    """Upload a local file to Colab VM, automatically chunking large files (>20 MiB) with SHA-256 verification."""
+    if not os.path.isfile(local_path):
+        raise FileNotFoundError(f"找不到本機檔案：{local_path}")
+
+    size = os.path.getsize(local_path)
+    expected_sha = _sha256_file(local_path)
+    remote_dir = os.path.dirname(remote_path) or "/content"
+
+    # Check if remote file already exists with identical size & sha256 (avoids re-uploading 200MB LoRA!)
+    probe_code = f"""
+import hashlib, json, os
+p = {remote_path!r}
+os.makedirs({remote_dir!r}, exist_ok=True)
+info = {{"exists": False}}
+if os.path.isfile(p) and os.path.getsize(p) == {size}:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    info = {{"exists": True, "size": os.path.getsize(p), "sha256": h.hexdigest()}}
+print({_PROBE_PREFIX!r} + json.dumps(info))
+"""
+    probe = _extract_marked_json(colab_exec_python(session, probe_code), _PROBE_PREFIX)
+    if probe.get("exists") and probe.get("sha256") == expected_sha:
+        return {"remote_path": remote_path, "size": size, "skipped": True, "chunked": False}
+
+    if size <= CHUNK_THRESHOLD_BYTES:
+        run_colab(["upload", "-s", session, local_path, remote_path], check=True)
+        return {"remote_path": remote_path, "size": size, "skipped": False, "chunked": False}
+
+    # Chunked upload for large LoRA weights / datasets
+    transfer_id = uuid.uuid4().hex[:10]
+    remote_chunk_dir = f"/content/.krea2_chunks/{transfer_id}"
+    colab_exec_python(
+        session,
+        f"import os; os.makedirs({remote_chunk_dir!r}, exist_ok=True); os.makedirs({remote_dir!r}, exist_ok=True)",
+    )
+
+    tmp_dir = tempfile.mkdtemp(prefix="krea2_up_")
+    part_names: List[str] = []
+    try:
+        with open(local_path, "rb") as src:
+            idx = 0
+            while True:
+                data = src.read(CHUNK_SIZE_BYTES)
+                if not data:
+                    break
+                part_name = f"part_{idx:04d}.bin"
+                part_local = os.path.join(tmp_dir, part_name)
+                with open(part_local, "wb") as pf:
+                    pf.write(data)
+                run_colab(
+                    ["upload", "-s", session, part_local, f"{remote_chunk_dir}/{part_name}"],
+                    check=True,
+                )
+                os.remove(part_local)
+                part_names.append(part_name)
+                idx += 1
+
+        reassemble_code = f"""
+import hashlib, json, os, shutil
+chunk_dir = {remote_chunk_dir!r}
+parts = {part_names!r}
+dst = {remote_path!r}
+expected = {expected_sha!r}
+tmp_dst = dst + ".tmp"
+h = hashlib.sha256()
+with open(tmp_dst, "wb") as out:
+    for name in parts:
+        p = os.path.join(chunk_dir, name)
+        with open(p, "rb") as src:
+            while True:
+                b = src.read(1024 * 1024)
+                if not b:
+                    break
+                out.write(b)
+                h.update(b)
+actual = h.hexdigest()
+shutil.rmtree(chunk_dir, ignore_errors=True)
+if actual != expected:
+    os.remove(tmp_dst)
+    raise RuntimeError(f"SHA256 mismatch after chunked upload: {{actual}} != {{expected}}")
+os.replace(tmp_dst, dst)
+print({_PROBE_PREFIX!r} + json.dumps({{"ok": True, "size": os.path.getsize(dst), "sha256": actual}}))
+"""
+        _extract_marked_json(colab_exec_python(session, reassemble_code), _PROBE_PREFIX)
+        return {
+            "remote_path": remote_path,
+            "size": size,
+            "skipped": False,
+            "chunked": True,
+            "parts": len(part_names),
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def download_file_from_colab(session: str, remote_path: str, local_path: str) -> Dict[str, Any]:
+    """Download a file from Colab VM, automatically chunking files >20 MiB with SHA-256 verification."""
+    os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+    probe_code = f"""
+import hashlib, json, os
+p = {remote_path!r}
+if not os.path.isfile(p):
+    raise FileNotFoundError(f"Remote file not found: {{p}}")
+size = os.path.getsize(p)
+h = hashlib.sha256()
+with open(p, "rb") as f:
+    while True:
+        b = f.read(1024 * 1024)
+        if not b:
+            break
+        h.update(b)
+print({_PROBE_PREFIX!r} + json.dumps({{"size": size, "sha256": h.hexdigest()}}))
+"""
+    info = _extract_marked_json(colab_exec_python(session, probe_code), _PROBE_PREFIX)
+    size = int(info["size"])
+    expected_sha = str(info["sha256"])
+
+    if size <= CHUNK_THRESHOLD_BYTES:
+        run_colab(["download", "-s", session, remote_path, local_path], check=True)
+        return {"local_path": local_path, "size": size, "chunked": False}
+
+    transfer_id = uuid.uuid4().hex[:10]
+    remote_chunk_dir = f"/content/.krea2_dl_chunks/{transfer_id}"
+    split_code = f"""
+import json, os
+src = {remote_path!r}
+out_dir = {remote_chunk_dir!r}
+chunk_size = {CHUNK_SIZE_BYTES}
+os.makedirs(out_dir, exist_ok=True)
+parts = []
+with open(src, "rb") as f:
+    idx = 0
+    while True:
+        b = f.read(chunk_size)
+        if not b:
+            break
+        name = f"part_{{idx:04d}}.bin"
+        with open(os.path.join(out_dir, name), "wb") as pf:
+            pf.write(b)
+        parts.append(name)
+        idx += 1
+print({_PROBE_PREFIX!r} + json.dumps({{"parts": parts}}))
+"""
+    split_info = _extract_marked_json(colab_exec_python(session, split_code), _PROBE_PREFIX)
+    parts: List[str] = list(split_info["parts"])
+
+    tmp_dir = tempfile.mkdtemp(prefix="krea2_dl_")
+    try:
+        h = hashlib.sha256()
+        with open(local_path, "wb") as dst:
+            for name in parts:
+                part_local = os.path.join(tmp_dir, name)
+                run_colab(
+                    ["download", "-s", session, f"{remote_chunk_dir}/{name}", part_local],
+                    check=True,
+                )
+                with open(part_local, "rb") as pf:
+                    while True:
+                        buf = pf.read(1024 * 1024)
+                        if not buf:
+                            break
+                        dst.write(buf)
+                        h.update(buf)
+                os.remove(part_local)
+        if h.hexdigest() != expected_sha:
+            raise RuntimeError(f"SHA256 mismatch after chunked download of {remote_path}")
+        return {"local_path": local_path, "size": size, "chunked": True, "parts": len(parts)}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            colab_exec_python(
+                session,
+                f"import shutil; shutil.rmtree({remote_chunk_dir!r}, ignore_errors=True)",
+            )
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Session lifecycle & Krea 2 bootstrap
+# ---------------------------------------------------------------------------
+
+
+def ensure_session(
+    session: str = DEFAULT_SESSION,
+    *,
+    gpu: Optional[str] = "L4",
+    high_mem: bool = False,
+) -> Dict[str, Any]:
+    """Reuse an active session or provision a new Colab runtime with the requested GPU."""
+    norm_gpu = normalize_gpu(gpu)
+    if is_session_active(session):
+        return {"session": session, "created": False, "gpu": norm_gpu or "EXISTING"}
+
+    cmd = ["new", "-s", session]
+    if norm_gpu:
+        cmd.extend(["--gpu", norm_gpu])
+    if high_mem:
+        cmd.append("--high-mem")
+    run_colab(cmd, check=True)
+    return {"session": session, "created": True, "gpu": norm_gpu or "CPU"}
+
+
+def sync_hf_token_to_colab(session: str, hf_token: str = "") -> bool:
+    """Securely upload HF_TOKEN into `/content/.hf_token` without logging it in CLI history."""
+    token = resolve_hf_token(hf_token)
+    if not token:
+        return False
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as tf:
+        tf.write(token)
+        tmp_path = tf.name
+    try:
+        os.chmod(tmp_path, 0o600)
+        run_colab(["upload", "-s", session, tmp_path, "/content/.hf_token"], check=True)
+        colab_exec_python(session, "import os; os.chmod('/content/.hf_token', 0o600)")
+        return True
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def bootstrap_colab_env(
+    session: str,
+    *,
+    repo_url: str = DEFAULT_REPO_URL,
+    install_infer_deps: bool = True,
+    hf_token: str = "",
+) -> Dict[str, Any]:
+    """Idempotently sync krea2-persona-studio, install inference deps, and log into Hugging Face."""
+    has_token = sync_hf_token_to_colab(session, hf_token=hf_token)
+    code = f"""
+import importlib.util, json, os, subprocess, sys
+
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+hf_authenticated = False
+if os.path.isfile("/content/.hf_token"):
+    tok = open("/content/.hf_token", "r", encoding="utf-8").read().strip()
+    if tok:
+        os.environ["HF_TOKEN"] = tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+        hf_authenticated = True
+
+repo_dir = "/content/krea2-persona-studio"
+repo_url = {repo_url!r}
+if os.path.isdir(os.path.join(repo_dir, ".git")):
+    subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=False)
+else:
+    subprocess.run(["git", "clone", "--depth=1", repo_url, repo_dir], check=True)
+
+if repo_dir not in sys.path:
+    sys.path.insert(0, repo_dir)
+
+installed_now = False
+if {bool(install_infer_deps)!r}:
+    def _has(name):
+        return importlib.util.find_spec(name) is not None
+
+    need = not (_has("diffusers") and _has("peft") and _has("hf_transfer") and _has("accelerate") and _has("safetensors"))
+    if not need:
+        try:
+            from diffusers import Krea2Pipeline  # noqa: F401
+        except Exception:
+            need = True
+
+    if need:
+        pkgs = [
+            "git+https://github.com/huggingface/diffusers.git",
+            "transformers", "accelerate", "safetensors", "peft",
+            "huggingface_hub", "hf_transfer", "pillow", "pyyaml",
+        ]
+        try:
+            subprocess.run(["uv", "pip", "install", "--system", "-q", "-U", *pkgs], check=True)
+        except Exception:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", *pkgs], check=True)
+        installed_now = True
+
+if hf_authenticated:
+    try:
+        from huggingface_hub import login
+        login(token=os.environ["HF_TOKEN"], add_to_git_credential=False)
+    except Exception:
+        pass
+
+gpu_name = "CPU"
+vram_gb = 0.0
+try:
+    import torch
+    if torch.cuda.is_available():
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1)
+except Exception:
+    pass
+
+print({_BOOTSTRAP_PREFIX!r} + json.dumps({{
+    "ready": True,
+    "gpu_name": gpu_name,
+    "vram_gb": vram_gb,
+    "installed_now": installed_now,
+    "hf_authenticated": hf_authenticated,
+}}))
+"""
+    out = colab_exec_python(session, code, timeout=0)
+    info = _extract_marked_json(out, _BOOTSTRAP_PREFIX)
+    info["hf_token_synced"] = has_token
+    return info
+
+
+def prepare_lora_on_colab(session: str, lora_spec: str) -> Tuple[str, Dict[str, Any]]:
+    """Resolve a LoRA (remote `/content/...`, local file, or Drive project/filename/ID) and upload to Colab."""
+    cleaned = (lora_spec or "").strip()
+    if not cleaned:
+        return "", {}
+    if cleaned.startswith("/content/"):
+        return cleaned, {"source": "remote_path", "remote_path": cleaned}
+
+    if os.path.isfile(cleaned):
+        remote_path = f"/content/loras/{os.path.basename(cleaned)}"
+        up = upload_file_to_colab(session, cleaned, remote_path)
+        return remote_path, {"source": "local_file", **up}
+
+    # Match against Google Drive LoRAs
+    loras = list_drive_loras()
+    match: Optional[Dict[str, Any]] = None
+    lower = cleaned.lower()
+    for item in loras:
+        if cleaned == item.get("file_id") or lower in (
+            str(item.get("filename") or "").lower(),
+            str(item.get("project") or "").lower(),
+        ):
+            match = item
+            break
+    if match is None:
+        for item in loras:
+            if lower in str(item.get("filename") or "").lower() or lower in str(item.get("project") or "").lower():
+                match = item
+                break
+    if match is None:
+        raise FileNotFoundError(
+            f"在 Google Drive 找不到符合 '{lora_spec}' 的 LoRA（可用 list-loras 查看現有清單）。"
+        )
+
+    os.makedirs(LORA_CACHE_DIR, exist_ok=True)
+    cached_local = os.path.join(LORA_CACHE_DIR, f"{match['file_id']}_{match['filename']}")
+    expected_size = int(match.get("size") or 0)
+    if not (os.path.isfile(cached_local) and (expected_size == 0 or os.path.getsize(cached_local) == expected_size)):
+        _run_gdrive(["readonly", "download", str(match["file_id"]), "--out", cached_local])
+
+    remote_path = f"/content/loras/{match['filename']}"
+    up = upload_file_to_colab(session, cached_local, remote_path)
+    return remote_path, {
+        "source": match.get("source"),
+        "project": match.get("project"),
+        "trigger_word": match.get("trigger_word"),
+        "subject": match.get("subject"),
+        **up,
+    }
+
+
+# ---------------------------------------------------------------------------
+# High-level commands: status / up / generate / train / stop / oauth
+# ---------------------------------------------------------------------------
+
+
+def cmd_status(session: str = DEFAULT_SESSION, *, include_loras: bool = True) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "mode": "colab-cli",
+        "session": session,
+        "colab_installed": False,
+        "authenticated": False,
+    }
+    try:
+        out["colab_bin"] = find_colab_bin()
+        out["colab_installed"] = True
+    except FileNotFoundError as exc:
+        out["error"] = str(exc)
+        return out
+
+    who = run_colab(["whoami"], check=False)
+    if who.returncode == 0:
+        out.update(parse_whoami(who.stdout))
+    else:
+        out["auth_error"] = _strip_keyring_warnings(who.stderr or who.stdout)
+
+    if out["authenticated"]:
+        usage_proc = run_colab(["usage"], check=False)
+        if usage_proc.returncode == 0:
+            out["usage"] = parse_usage(usage_proc.stdout)
+
+        sess_proc = run_colab(["sessions"], check=False)
+        if sess_proc.returncode == 0:
+            parsed = parse_sessions(sess_proc.stdout)
+            local_map = get_local_sessions_json()
+            out["sessions"] = parsed
+            out["session_online"] = (session in local_map) or any(s.get("name") == session for s in parsed)
+            if session in local_map:
+                smeta = local_map[session]
+                out["session_hardware"] = smeta.get("hardware") or smeta.get("accelerator") or ""
+
+    try:
+        folders = resolve_drive_root(create=False)
+        out["generated_folder_url"] = folders.get("generated_folder_url", "")
+        if include_loras:
+            out["available_loras"] = list_drive_loras()
+    except Exception as exc:
+        out["drive_warning"] = str(exc)
+
+    return out
+
+
+def cmd_up(
+    *,
+    session: str = DEFAULT_SESSION,
+    gpu: Optional[str] = "L4",
+    high_mem: bool = False,
+    bootstrap: bool = True,
+    repo_url: str = DEFAULT_REPO_URL,
+) -> Dict[str, Any]:
+    sess_info = ensure_session(session, gpu=gpu, high_mem=high_mem)
+    boot_info: Dict[str, Any] = {}
+    if bootstrap:
+        boot_info = bootstrap_colab_env(session, repo_url=repo_url, install_infer_deps=True)
+    return {
+        "status": "ready",
+        "session": session,
+        "created": sess_info["created"],
+        "requested_gpu": sess_info["gpu"],
+        **boot_info,
+    }
+
+
+def cmd_stop(*, session: str = DEFAULT_SESSION, stop_all: bool = False) -> Dict[str, Any]:
+    args = ["stop", "--all"] if stop_all else ["stop", "-s", session]
+    proc = run_colab(args, check=False)
+    verify = run_colab(["usage"], check=False)
+    usage = parse_usage(verify.stdout) if verify.returncode == 0 else {}
+    return {
+        "status": "stopped" if proc.returncode == 0 else "warning",
+        "session": "ALL" if stop_all else session,
+        "output": _strip_keyring_warnings(proc.stdout or proc.stderr),
+        "remaining_active_assignments": usage.get("active_assignments"),
+        "balance_cu": usage.get("balance_cu"),
+    }
+
+
+def cmd_generate(
+    *,
+    prompt: str,
+    session: str = DEFAULT_SESSION,
+    gpu: Optional[str] = "L4",
+    high_mem: bool = False,
+    model: str = "turbo",
+    resolution: str = "896x1152",
+    num_images: int = 2,
+    lora: str = "",
+    lora_weight: float = 0.95,
+    seed: int = -1,
+    steps: Optional[int] = None,
+    cfg: Optional[float] = None,
+    prefix: str = "krea2",
+    upload_to_drive: bool = True,
+    save_local_dir: str = "",
+    auto_stop: bool = False,
+    repo_url: str = DEFAULT_REPO_URL,
+) -> Dict[str, Any]:
+    """End-to-end Krea 2 image generation on Colab GPU via `google-colab-cli`."""
+    job_id = f"job_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    sess_info = ensure_session(session, gpu=gpu, high_mem=high_mem)
+
+    try:
+        boot_info = bootstrap_colab_env(session, repo_url=repo_url, install_infer_deps=True)
+        remote_lora_path, lora_meta = prepare_lora_on_colab(session, lora)
+        remote_out_dir = f"/content/krea2_out/{job_id}"
+
+        gen_code = f"""
+import json, os, sys
+if "/content/krea2-persona-studio" not in sys.path:
+    sys.path.insert(0, "/content/krea2-persona-studio")
+
+if os.path.isfile("/content/.hf_token") and not os.environ.get("HF_TOKEN"):
+    tok = open("/content/.hf_token", "r", encoding="utf-8").read().strip()
+    if tok:
+        os.environ["HF_TOKEN"] = tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+
+from pipeline.infer import Krea2Generator, parse_resolution
+
+model_name = {model!r}
+engines = globals().setdefault("_KREA2_ENGINES", {{}})
+if model_name not in engines:
+    # Unload any other cached model first to avoid GPU OOM when switching turbo <-> raw
+    if engines:
+        engines.clear()
+        import gc, torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    engines[model_name] = Krea2Generator(model=model_name)
+
+engine = engines[model_name]
+engine.set_lora({remote_lora_path!r}, weight={float(lora_weight)!r})
+width, height = parse_resolution({resolution!r})
+items = engine.generate(
+    prompt={prompt!r},
+    width=width,
+    height=height,
+    num_images={int(num_images)!r},
+    steps={steps!r},
+    guidance_scale={cfg!r},
+    seed={int(seed)!r},
+    output_dir={remote_out_dir!r},
+    prefix={prefix!r},
+)
+payload = {{
+    "status": "done",
+    "job_id": {job_id!r},
+    "model": engine.repo_id,
+    "memory_mode": engine.memory_mode,
+    "width": width,
+    "height": height,
+    "lora_path": {remote_lora_path!r},
+    "lora_weight": {float(lora_weight)!r} if {remote_lora_path!r} else None,
+    "files": [
+        {{
+            "remote_path": it["path"],
+            "filename": os.path.basename(it["path"]),
+            "meta_remote_path": os.path.splitext(it["path"])[0] + ".json",
+            "seed": it["seed"],
+            "elapsed_sec": it["elapsed_sec"],
+        }}
+        for it in items if it.get("path")
+    ],
+}}
+print({_RESULT_PREFIX!r} + json.dumps(payload, ensure_ascii=False))
+"""
+        stdout = colab_exec_python(session, gen_code, timeout=0)
+        result = _extract_marked_json(stdout, _RESULT_PREFIX)
+
+        # Download generated PNGs + metadata JSONs
+        tmp_dl_dir = save_local_dir if save_local_dir else tempfile.mkdtemp(prefix="krea2_gen_")
+        os.makedirs(tmp_dl_dir, exist_ok=True)
+        uploaded_drive_files: List[str] = []
+        local_files: List[str] = []
+        folders: Dict[str, str] = {}
+
+        try:
+            if upload_to_drive:
+                folders = resolve_drive_root(create=True)
+            for fitem in result.get("files", []):
+                fname = fitem["filename"]
+                local_img = os.path.join(tmp_dl_dir, fname)
+                download_file_from_colab(session, fitem["remote_path"], local_img)
+                local_files.append(local_img)
+                if upload_to_drive and folders.get("generated_id"):
+                    _run_gdrive(["mutate", "upload", local_img, "--parent", folders["generated_id"]])
+                    uploaded_drive_files.append(fname)
+
+                meta_remote = fitem.get("meta_remote_path")
+                if meta_remote:
+                    meta_name = os.path.basename(meta_remote)
+                    local_meta = os.path.join(tmp_dl_dir, meta_name)
+                    try:
+                        download_file_from_colab(session, meta_remote, local_meta)
+                        if upload_to_drive and folders.get("generated_id"):
+                            _run_gdrive(["mutate", "upload", local_meta, "--parent", folders["generated_id"]])
+                    except Exception:
+                        pass
+        finally:
+            if not save_local_dir and os.path.isdir(tmp_dl_dir):
+                shutil.rmtree(tmp_dl_dir, ignore_errors=True)
+
+        result["session"] = session
+        result["session_created"] = sess_info["created"]
+        result["gpu_name"] = boot_info.get("gpu_name")
+        result["vram_gb"] = boot_info.get("vram_gb")
+        if lora_meta:
+            result["lora_meta"] = lora_meta
+        if upload_to_drive:
+            result["drive_uploaded"] = uploaded_drive_files
+            result["generated_folder_url"] = folders.get("generated_folder_url", "")
+        if save_local_dir:
+            result["local_files"] = local_files
+        return result
+    finally:
+        if auto_stop:
+            cmd_stop(session=session)
+
+
+def cmd_train(
+    *,
+    project: str,
+    trigger: str = "k2char",
+    subject: str = "woman",
+    steps: int = 1500,
+    rank: int = 32,
+    stages: str = "preprocess,caption,train,eval",
+    session: str = DEFAULT_SESSION,
+    gpu: Optional[str] = "A100",
+    high_mem: bool = False,
+    local_photos_dir: str = "",
+    auto_stop: bool = True,
+    repo_url: str = DEFAULT_REPO_URL,
+) -> Dict[str, Any]:
+    """Run Krea-2-Raw LoRA training + Turbo evaluation on Colab GPU without `drive.mount()`."""
+    sess_info = ensure_session(session, gpu=gpu, high_mem=high_mem)
+    tmp_work = tempfile.mkdtemp(prefix="krea2_train_sync_")
+
+    try:
+        boot_info = bootstrap_colab_env(session, repo_url=repo_url, install_infer_deps=False)
+        folders = resolve_drive_root(create=True)
+
+        # 1. Gather training photos (from local dir or Drive Krea2_AutoPipeline/input_photos/)
+        photos_dir = local_photos_dir
+        if not photos_dir:
+            photos_dir = os.path.join(tmp_work, "input_photos")
+            os.makedirs(photos_dir, exist_ok=True)
+            inp_id = folders.get("input_photos_id")
+            if not inp_id:
+                raise RuntimeError("Google Drive 找不到 Krea2_AutoPipeline/input_photos 資料夾。")
+            items = _extract_items(_run_gdrive(["readonly", "ls", inp_id, "--max", "200", "--json"]))
+            img_exts = (".jpg", ".jpeg", ".png", ".webp")
+            downloaded = 0
+            for it in items:
+                fname = str(it.get("name") or "")
+                if fname.lower().endswith(img_exts) and it.get("id"):
+                    _run_gdrive(["readonly", "download", str(it["id"]), "--out", os.path.join(photos_dir, fname)])
+                    downloaded += 1
+            if downloaded == 0:
+                raise RuntimeError("Krea2_AutoPipeline/input_photos/ 內沒有找到任何訓練照片。")
+
+        # 2. Bundle input photos into a tarball and upload once to Colab
+        tar_path = os.path.join(tmp_work, "input_photos.tar.gz")
+        photo_count = 0
+        with tarfile.open(tar_path, "w:gz") as tar:
+            for fname in sorted(os.listdir(photos_dir)):
+                fpath = os.path.join(photos_dir, fname)
+                if os.path.isfile(fpath) and fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    tar.add(fpath, arcname=fname)
+                    photo_count += 1
+        if photo_count == 0:
+            raise RuntimeError(f"找不到任何圖片檔：{photos_dir}")
+
+        remote_base = f"/content/krea2_train/{project}"
+        remote_input_dir = f"{remote_base}/input_photos"
+        remote_output_root = "/content/krea2_train/outputs"
+        upload_file_to_colab(session, tar_path, f"{remote_base}/input_photos.tar.gz")
+
+        cfg_payload = {
+            "project_name": project,
+            "trigger_word": trigger,
+            "gender_or_subject": subject,
+            "drive_input_dir": remote_input_dir,
+            "drive_output_root": remote_output_root,
+            "train_steps": int(steps),
+            "lora_rank": int(rank),
+            "auto_disconnect_when_done": False,
+        }
+        cfg_local = os.path.join(tmp_work, "config.json")
+        with open(cfg_local, "w", encoding="utf-8") as f:
+            json.dump(cfg_payload, f, ensure_ascii=False, indent=2)
+        upload_file_to_colab(session, cfg_local, f"{remote_base}/config.json")
+
+        # 3. Extract photos, install full training deps (ai-toolkit + insightface), and run pipeline stages
+        train_code = f"""
+import glob, json, os, shutil, sys, tarfile
+
+if "/content/krea2-persona-studio" not in sys.path:
+    sys.path.insert(0, "/content/krea2-persona-studio")
+
+if os.path.isfile("/content/.hf_token"):
+    tok = open("/content/.hf_token", "r", encoding="utf-8").read().strip()
+    if tok:
+        os.environ["HF_TOKEN"] = tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+
+remote_input = {remote_input_dir!r}
+os.makedirs(remote_input, exist_ok=True)
+with tarfile.open({f'{remote_base}/input_photos.tar.gz'!r}, "r:gz") as tar:
+    tar.extractall(path=remote_input)
+
+from pipeline.config import load_config
+from pipeline.deps import install_dependencies
+from pipeline.cli import parse_stages, run_pipeline
+
+cfg = load_config({f'{remote_base}/config.json'!r})
+install_dependencies(cfg)
+run_pipeline(cfg, parse_stages({stages!r}))
+
+best_files = sorted(glob.glob(os.path.join(cfg.drive_best_dir, "*.safetensors")))
+eval_files = sorted(glob.glob(os.path.join(cfg.drive_eval_dir, "*")))
+print({_RESULT_PREFIX!r} + json.dumps({{
+    "status": "done",
+    "project": cfg.project_name,
+    "best_loras": best_files,
+    "eval_files": [p for p in eval_files if os.path.isfile(p)],
+}}, ensure_ascii=False))
+"""
+        stdout = colab_exec_python(session, train_code, timeout=0)
+        res = _extract_marked_json(stdout, _RESULT_PREFIX)
+
+        # 4. Download BEST_LORA & turbo_eval and upload to Drive Krea2_AutoPipeline/outputs/<project>/
+        proj_folder_id = _ensure_folder(folders["outputs_id"], project)
+        best_folder_id = _ensure_folder(proj_folder_id, "BEST_LORA")
+        eval_folder_id = _ensure_folder(proj_folder_id, "turbo_eval")
+        _run_gdrive(["mutate", "upload", cfg_local, "--parent", proj_folder_id])
+
+        uploaded_loras: List[str] = []
+        dl_dir = os.path.join(tmp_work, "downloads")
+        os.makedirs(dl_dir, exist_ok=True)
+
+        for remote_lora in res.get("best_loras", []):
+            fname = os.path.basename(remote_lora)
+            local_dst = os.path.join(dl_dir, fname)
+            download_file_from_colab(session, remote_lora, local_dst)
+            _run_gdrive(["mutate", "upload", local_dst, "--parent", best_folder_id])
+            uploaded_loras.append(fname)
+
+        uploaded_eval: List[str] = []
+        for remote_ev in res.get("eval_files", []):
+            fname = os.path.basename(remote_ev)
+            local_dst = os.path.join(dl_dir, fname)
+            download_file_from_colab(session, remote_ev, local_dst)
+            _run_gdrive(["mutate", "upload", local_dst, "--parent", eval_folder_id])
+            uploaded_eval.append(fname)
+
+        return {
+            "status": "done",
+            "session": session,
+            "session_created": sess_info["created"],
+            "gpu_name": boot_info.get("gpu_name"),
+            "project": project,
+            "trigger_word": trigger,
+            "photo_count": photo_count,
+            "uploaded_best_loras": uploaded_loras,
+            "uploaded_eval_files": uploaded_eval,
+            "project_folder_url": f"https://drive.google.com/drive/folders/{proj_folder_id}",
+            "best_lora_folder_url": f"https://drive.google.com/drive/folders/{best_folder_id}",
+            "auto_stopped": auto_stop,
+        }
+    finally:
+        shutil.rmtree(tmp_work, ignore_errors=True)
+        if auto_stop:
+            cmd_stop(session=session)
+
+
+# ---------------------------------------------------------------------------
+# Headless OAuth2 helpers (for fresh Antigravity Remote VMs)
+# ---------------------------------------------------------------------------
+
+
+def cmd_oauth_init() -> Dict[str, Any]:
+    """Generate a Google OAuth2 authorization URL and persist the PKCE code_verifier locally."""
+    py_bin = find_colab_python()
+    script = f"""
+import json, os
+from importlib import resources
+from google_auth_oauthlib.flow import InstalledAppFlow
+from colab_cli import auth
+
+config = json.loads(resources.files("colab_cli").joinpath("oauth_config.json").read_text())
+flow = InstalledAppFlow.from_client_config(config, auth.PUBLIC_SCOPES)
+flow.redirect_uri = auth.REMOTE_REDIRECT_URI
+auth_url, state = flow.authorization_url(prompt="consent", token_usage="remote")
+
+state_path = {OAUTH_STATE_PATH!r}
+os.makedirs(os.path.dirname(state_path), exist_ok=True)
+with open(state_path, "w", encoding="utf-8") as f:
+    json.dump({{"state": state, "code_verifier": flow.code_verifier}}, f)
+os.chmod(state_path, 0o600)
+print(json.dumps({{"auth_url": auth_url, "state_saved": True}}))
+"""
+    proc = subprocess.run([py_bin, "-c", script], capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout.strip())
+
+
+def cmd_oauth_exchange(
+    *,
+    env_var: str = "COLAB_OAUTH_CODE",
+    drive_doc_name: str = "",
+    trash_drive_doc: bool = True,
+) -> Dict[str, Any]:
+    """Exchange an authorization code (from env var or temporary Drive doc) for `~/.config/colab-cli/token.json`."""
+    if not os.path.isfile(OAUTH_STATE_PATH):
+        raise FileNotFoundError("找不到進行中的 OAuth state，請先執行 `oauth-init`。")
+
+    tmp_code_file: Optional[str] = None
+    doc_id = ""
+    try:
+        if drive_doc_name:
+            folders = resolve_drive_root(create=False)
+            root_id = folders.get("root_id")
+            if not root_id:
+                raise RuntimeError(f"找不到 Google Drive 的 {ROOT_FOLDER_NAME} 資料夾。")
+            items = _extract_items(_run_gdrive(["readonly", "ls", root_id, "--max", "100", "--json"]))
+            target = next(
+                (it for it in items if str(it.get("name") or "").lower() == drive_doc_name.lower()),
+                None,
+            )
+            if not target or not target.get("id"):
+                raise FileNotFoundError(f"在 {ROOT_FOLDER_NAME} 找不到暫存檔案 '{drive_doc_name}'。")
+            doc_id = str(target["id"])
+            with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tf:
+                tmp_code_file = tf.name
+            if target.get("mimeType") == "application/vnd.google-apps.document":
+                _run_gdrive(["readonly", "export", doc_id, tmp_code_file, "--format", "txt"])
+            else:
+                _run_gdrive(["readonly", "download", doc_id, "--out", tmp_code_file])
+            raw_code = open(tmp_code_file, "r", encoding="utf-8-sig").read()
+        else:
+            raw_code = os.environ.get(env_var) or ""
+            if not raw_code.strip():
+                raise ValueError(f"未設定環境變數 {env_var}，也沒有指定 --drive-doc。")
+
+        code = "".join(raw_code.split())
+        py_bin = find_colab_python()
+        script = f"""
+import json, os
+from importlib import resources
+from google_auth_oauthlib.flow import InstalledAppFlow
+from colab_cli import auth
+
+with open({OAUTH_STATE_PATH!r}, "r", encoding="utf-8") as f:
+    saved = json.load(f)
+
+config = json.loads(resources.files("colab_cli").joinpath("oauth_config.json").read_text())
+flow = InstalledAppFlow.from_client_config(config, auth.PUBLIC_SCOPES)
+flow.redirect_uri = auth.REMOTE_REDIRECT_URI
+flow.code_verifier = saved["code_verifier"]
+flow.oauth2session.scope = None
+token = flow.fetch_token(code=os.environ["_COLAB_EXCHANGE_CODE"])
+flow.oauth2session.scope = token.get("scope")
+creds = flow.credentials
+
+token_path = auth.LEGACY_TOKEN_PATH
+os.makedirs(os.path.dirname(token_path), exist_ok=True)
+with open(token_path, "w", encoding="utf-8") as f:
+    f.write(creds.to_json())
+os.chmod(token_path, 0o600)
+print(json.dumps({{"ok": True, "valid": bool(creds.valid), "has_refresh_token": bool(creds.refresh_token)}}))
+"""
+        env = os.environ.copy()
+        env["_COLAB_EXCHANGE_CODE"] = code
+        proc = subprocess.run([py_bin, "-c", script], capture_output=True, text=True, check=True, env=env)
+        result = json.loads(proc.stdout.strip())
+        if doc_id and trash_drive_doc:
+            _run_gdrive(["mutate", "trash", doc_id])
+            result["drive_doc_trashed"] = True
+        return result
+    finally:
+        if tmp_code_file and os.path.exists(tmp_code_file):
+            os.remove(tmp_code_file)
+        if os.path.exists(OAUTH_STATE_PATH):
+            os.remove(OAUTH_STATE_PATH)
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m pipeline.colab_cli_client",
+        description="Zero-browser Krea 2 Colab GPU controller via google-colab-cli + gdrive CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_st = sub.add_parser("status", help="Show Colab auth, CU balance, active sessions, and Drive LoRAs")
+    p_st.add_argument("-s", "--session", default=DEFAULT_SESSION)
+    p_st.add_argument("--no-loras", action="store_true")
+
+    sub.add_parser("list-loras", help="List trained LoRAs available on Google Drive")
+
+    p_up = sub.add_parser("up", help="Provision or reuse a Colab GPU session and bootstrap Krea 2 env")
+    p_up.add_argument("-s", "--session", default=DEFAULT_SESSION)
+    p_up.add_argument("--gpu", default="L4", help="T4 | L4 | G4 | A100 | H100 | CPU")
+    p_up.add_argument("--high-mem", action="store_true")
+    p_up.add_argument("--no-bootstrap", action="store_true")
+    p_up.add_argument("--repo-url", default=DEFAULT_REPO_URL)
+
+    p_gen = sub.add_parser("generate", help="Generate Krea 2 images on Colab GPU and save to Drive")
+    p_gen.add_argument("--prompt", required=True)
+    p_gen.add_argument("-s", "--session", default=DEFAULT_SESSION)
+    p_gen.add_argument("--gpu", default="L4", help="GPU to allocate if session is not running")
+    p_gen.add_argument("--high-mem", action="store_true")
+    p_gen.add_argument("--model", default="turbo", help="turbo | raw | HF repo id")
+    p_gen.add_argument("--resolution", default="896x1152")
+    p_gen.add_argument("--num-images", type=int, default=2)
+    p_gen.add_argument("--lora", default="", help="Drive LoRA name/project/ID, local path, or /content/... path")
+    p_gen.add_argument("--lora-weight", type=float, default=0.95)
+    p_gen.add_argument("--seed", type=int, default=-1)
+    p_gen.add_argument("--steps", type=int, default=None)
+    p_gen.add_argument("--cfg", type=float, default=None)
+    p_gen.add_argument("--prefix", default="krea2")
+    p_gen.add_argument("--no-drive-upload", action="store_true")
+    p_gen.add_argument("--save-local", default="", help="Optional local folder to keep downloaded PNGs")
+    p_gen.add_argument("--auto-stop", action="store_true", help="Automatically stop Colab VM when done")
+    p_gen.add_argument("--repo-url", default=DEFAULT_REPO_URL)
+
+    p_tr = sub.add_parser("train", help="Run Krea-2-Raw LoRA training + Turbo eval on Colab GPU")
+    p_tr.add_argument("--project", required=True)
+    p_tr.add_argument("--trigger", default="k2char")
+    p_tr.add_argument("--subject", default="woman", choices=["woman", "man", "person"])
+    p_tr.add_argument("--steps", type=int, default=1500)
+    p_tr.add_argument("--rank", type=int, default=32, choices=[16, 32, 64])
+    p_tr.add_argument("--stages", default="preprocess,caption,train,eval")
+    p_tr.add_argument("-s", "--session", default=DEFAULT_SESSION)
+    p_tr.add_argument("--gpu", default="A100")
+    p_tr.add_argument("--high-mem", action="store_true")
+    p_tr.add_argument("--local-photos-dir", default="")
+    p_tr.add_argument("--keep", action="store_true", help="Keep Colab VM alive after training (default: auto-stop)")
+    p_tr.add_argument("--repo-url", default=DEFAULT_REPO_URL)
+
+    p_stop = sub.add_parser("stop", help="Stop Colab session and verify 0 active assignments")
+    p_stop.add_argument("-s", "--session", default=DEFAULT_SESSION)
+    p_stop.add_argument("--all", action="store_true", dest="stop_all")
+
+    p_url = sub.add_parser("url", help="Print browser URL attaching to the active Colab session")
+    p_url.add_argument("-s", "--session", default=DEFAULT_SESSION)
+
+    sub.add_parser("oauth-init", help="Start headless remote OAuth2 flow and print authorization URL")
+    p_ex = sub.add_parser("oauth-exchange", help="Complete OAuth2 flow using env var or Drive doc")
+    p_ex.add_argument("--env-var", default="COLAB_OAUTH_CODE")
+    p_ex.add_argument("--drive-doc", default="", help="Temp Google Doc name inside Krea2_AutoPipeline")
+    p_ex.add_argument("--keep-drive-doc", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "status":
+        out = cmd_status(args.session, include_loras=not args.no_loras)
+    elif args.command == "list-loras":
+        out = {"loras": list_drive_loras()}
+    elif args.command == "up":
+        out = cmd_up(
+            session=args.session,
+            gpu=args.gpu,
+            high_mem=args.high_mem,
+            bootstrap=not args.no_bootstrap,
+            repo_url=args.repo_url,
+        )
+    elif args.command == "generate":
+        out = cmd_generate(
+            prompt=args.prompt,
+            session=args.session,
+            gpu=args.gpu,
+            high_mem=args.high_mem,
+            model=args.model,
+            resolution=args.resolution,
+            num_images=args.num_images,
+            lora=args.lora,
+            lora_weight=args.lora_weight,
+            seed=args.seed,
+            steps=args.steps,
+            cfg=args.cfg,
+            prefix=args.prefix,
+            upload_to_drive=not args.no_drive_upload,
+            save_local_dir=args.save_local,
+            auto_stop=args.auto_stop,
+            repo_url=args.repo_url,
+        )
+    elif args.command == "train":
+        out = cmd_train(
+            project=args.project,
+            trigger=args.trigger,
+            subject=args.subject,
+            steps=args.steps,
+            rank=args.rank,
+            stages=args.stages,
+            session=args.session,
+            gpu=args.gpu,
+            high_mem=args.high_mem,
+            local_photos_dir=args.local_photos_dir,
+            auto_stop=not args.keep,
+            repo_url=args.repo_url,
+        )
+    elif args.command == "stop":
+        out = cmd_stop(session=args.session, stop_all=args.stop_all)
+    elif args.command == "url":
+        proc = run_colab(["url", "-s", args.session], check=True)
+        out = {"session": args.session, "url": _strip_keyring_warnings(proc.stdout)}
+    elif args.command == "oauth-init":
+        out = cmd_oauth_init()
+    elif args.command == "oauth-exchange":
+        out = cmd_oauth_exchange(
+            env_var=args.env_var,
+            drive_doc_name=args.drive_doc,
+            trash_drive_doc=not args.keep_drive_doc,
+        )
+    else:
+        return 1
+
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
