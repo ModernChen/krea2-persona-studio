@@ -131,8 +131,8 @@ def optimize_krea2_memory(
         except Exception as exc:
             print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 model_cpu_offload...", flush=True)
 
-    # Prefer model_cpu_offload when available before falling back to block/sequential offload
-    if vram_gb >= 14.0 and hasattr(pipe, "enable_model_cpu_offload"):
+    # Prefer model_cpu_offload on >=18GB GPUs; <=16GB GPUs (e.g. T4 14.6GB) need block-level offload to avoid OOM
+    if vram_gb >= 18.0 and hasattr(pipe, "enable_model_cpu_offload"):
         try:
             pipe.enable_model_cpu_offload()
             return "model_cpu_offload"
