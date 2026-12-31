@@ -244,6 +244,7 @@ def run_colab(
     proc = subprocess.run(
         [colab_bin, *args],
         input=stdin_text,
+        stdin=subprocess.DEVNULL if stdin_text is None else None,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -539,14 +540,15 @@ def resolve_hf_token(explicit: str = "", *, storage: Optional[DriveStorage] = No
 # ---------------------------------------------------------------------------
 
 
-def colab_exec_python(session: str, code: str, *, timeout: int = 0) -> str:
-    """Execute Python code on the Colab kernel using a temp `.py` file with `--timeout`."""
+def colab_exec_python(session: str, code: str, *, timeout: int = 300) -> str:
+    """Execute Python code on the Colab kernel using a temp `.py` file with an idle `--timeout`."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", encoding="utf-8", delete=False) as tf:
         tf.write(code)
         script_path = tf.name
     try:
+        effective_timeout = 300 if timeout == 0 else timeout
         proc = run_colab(
-            ["exec", "-s", session, "--timeout", str(timeout), "-f", script_path],
+            ["exec", "-s", session, "--timeout", str(effective_timeout), "-f", script_path],
             check=True,
         )
         return proc.stdout
