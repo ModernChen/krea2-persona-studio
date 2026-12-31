@@ -544,8 +544,14 @@ def resolve_hf_token(explicit: str = "", *, storage: Optional[DriveStorage] = No
 # ---------------------------------------------------------------------------
 
 
-def colab_exec_python(session: str, code: str, *, timeout: int = 300) -> str:
-    """Execute Python code on the Colab kernel using a temp `.py` file with an idle `--timeout`."""
+def colab_exec_python(
+    session: str,
+    code: str,
+    *,
+    timeout: int = 300,
+    wall_timeout: Optional[int] = None,
+) -> str:
+    """Execute Python code on the Colab kernel using a temp `.py` file with idle and optional wall timeouts."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", encoding="utf-8", delete=False) as tf:
         tf.write(code)
         script_path = tf.name
@@ -554,6 +560,7 @@ def colab_exec_python(session: str, code: str, *, timeout: int = 300) -> str:
         proc = run_colab(
             ["exec", "-s", session, "--timeout", str(effective_timeout), "-f", script_path],
             check=True,
+            timeout=wall_timeout,
         )
         return proc.stdout
     finally:
@@ -934,8 +941,13 @@ def sync_hf_token_to_colab(
         tmp_path = tf.name
     try:
         os.chmod(tmp_path, 0o600)
-        run_colab(["upload", "-s", session, tmp_path, "/content/.hf_token"], check=True)
-        colab_exec_python(session, "import os; os.chmod('/content/.hf_token', 0o600)")
+        run_colab(["upload", "-s", session, tmp_path, "/content/.hf_token"], check=True, timeout=60)
+        colab_exec_python(
+            session,
+            "import os; os.chmod('/content/.hf_token', 0o600)",
+            timeout=30,
+            wall_timeout=45,
+        )
         return True
     finally:
         if os.path.exists(tmp_path):
