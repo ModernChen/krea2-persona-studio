@@ -49,6 +49,7 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 4,
         "default_guidance": 1.0,
         "vram_full_gb": 18.0,
+        "vram_offload_gb": 12.0,
         "gated": False,
     },
 }
@@ -82,6 +83,7 @@ def resolve_model_preset(model: str) -> Dict[str, Any]:
             "default_steps": 4 if is_klein else (8 if is_turbo else 28),
             "default_guidance": 1.0 if is_klein else (0.0 if is_turbo else 4.0),
             "vram_full_gb": 38.0,
+            "vram_offload_gb": 12.0 if is_klein else 18.0,
             "gated": False,
         }
     supported = ", ".join(MODEL_PRESETS.keys())
@@ -106,16 +108,16 @@ def optimize_krea2_memory(
     vram_gb: float,
     dtype: Any,
     vram_full_gb: float = 38.0,
+    vram_offload_gb: float = 18.0,
 ) -> str:
     """Configure Diffusers VRAM strategy for A100 (>=38GB), L4 (22-24GB), and <=16GB GPUs."""
     import torch
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-    if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-        pipe.vae.enable_tiling()
-
     if vram_gb >= vram_full_gb:
+        if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+            pipe.vae.enable_tiling()
         pipe.to("cuda")
         return "full_gpu_bf16"
 
@@ -126,19 +128,24 @@ def optimize_krea2_memory(
                 storage_dtype=torch.float8_e4m3fn,
                 compute_dtype=dtype,
             )
+            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
             pipe.enable_model_cpu_offload()
             return "fp8_layerwise_casting+model_offload"
         except Exception as exc:
             print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 model_cpu_offload...", flush=True)
 
-    # Prefer model_cpu_offload on >=18GB GPUs; <=16GB GPUs (e.g. T4 14.6GB) need block-level offload to avoid OOM
-    if vram_gb >= 18.0 and hasattr(pipe, "enable_model_cpu_offload"):
+    # Use model_cpu_offload when the largest component fits in VRAM (e.g. 4B FLUX.2-klein on 14.6GB T4)
+    if vram_gb >= vram_offload_gb and hasattr(pipe, "enable_model_cpu_offload"):
         try:
+            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
             pipe.enable_model_cpu_offload()
             return "model_cpu_offload"
         except Exception as exc:
             print(f"⚠️ model_cpu_offload 不可用（{exc}），改用 group offload...", flush=True)
 
+    # Note: do NOT combine vae.enable_tiling() + use_stream=True with group offload (causes CPU/CUDA device mismatch in tiled_decode)
     if hasattr(pipe, "enable_group_offload"):
         try:
             pipe.enable_group_offload(
@@ -146,7 +153,7 @@ def optimize_krea2_memory(
                 offload_device=torch.device("cpu"),
                 offload_type="block_level",
                 num_blocks_per_group=1,
-                use_stream=True,
+                use_stream=False,
                 low_cpu_mem_usage=True,
             )
             return "block_group_offload"
@@ -182,6 +189,7 @@ class Krea2Generator:
         self.default_steps: int = preset["default_steps"]
         self.default_guidance: Optional[float] = preset.get("default_guidance")
         self.vram_full_gb: float = float(preset.get("vram_full_gb") or 38.0)
+        self.vram_offload_gb: float = float(preset.get("vram_offload_gb") or 18.0)
 
         gpu_name, vram_gb, is_high_vram = detect_gpu()
         self.is_high_vram = is_high_vram
@@ -192,7 +200,11 @@ class Krea2Generator:
         print(f"⬇️ 載入 {self.repo_id}（{self.pipeline_class} | GPU: {gpu_name}, {vram_gb:.1f} GB, dtype={dtype}）...")
         self.pipe = _load_diffusers_pipeline(self.repo_id, self.pipeline_class, dtype)
         self.memory_mode = optimize_krea2_memory(
-            self.pipe, vram_gb=vram_gb, dtype=dtype, vram_full_gb=self.vram_full_gb
+            self.pipe,
+            vram_gb=vram_gb,
+            dtype=dtype,
+            vram_full_gb=self.vram_full_gb,
+            vram_offload_gb=self.vram_offload_gb,
         )
         self.gen_device = "cuda" if self.memory_mode == "full_gpu_bf16" else "cpu"
 
