@@ -751,6 +751,7 @@ def ensure_session(
     high_mem: bool = False,
 ) -> Dict[str, Any]:
     """Reuse an active session or provision a new Colab runtime with the requested GPU."""
+    cancel_idle_watchdog(session)
     norm_gpu = normalize_gpu(gpu)
     if is_session_active(session):
         return {"session": session, "created": False, "gpu": norm_gpu or "EXISTING"}
