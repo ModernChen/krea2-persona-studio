@@ -505,12 +505,16 @@ def list_drive_loras() -> List[Dict[str, Any]]:
 
 def resolve_hf_token(explicit: str = "", *, storage: Optional[DriveStorage] = None) -> str:
     """Resolve Hugging Face token from explicit arg -> env -> local cache -> Drive `.hf_token`."""
-    for candidate in (
-        explicit,
-        os.environ.get("HF_TOKEN") or "",
-        os.environ.get("HUGGING_FACE_HUB_TOKEN") or "",
-    ):
-        val = candidate.strip()
+    candidates = [
+        (explicit or "").strip(),
+        (os.environ.get("HF_TOKEN") or "").strip(),
+        (os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip(),
+    ]
+    # Prefer well-formed Hugging Face access tokens (`hf_...`) if multiple env vars exist
+    for val in candidates:
+        if val.startswith("hf_"):
+            return val
+    for val in candidates:
         if val:
             return val
 
@@ -746,25 +750,173 @@ print({_PROBE_PREFIX!r} + json.dumps({{"parts": parts}}))
 # ---------------------------------------------------------------------------
 
 
+def _list_server_endpoints() -> List[str]:
+    """Return currently active server assignment endpoint IDs via colab_cli Client."""
+    py_bin = find_colab_python()
+    script = """
+import json
+from colab_cli.common import state
+try:
+    items = state.client.list_assignments()
+    print(json.dumps([a.endpoint for a in items]))
+except Exception:
+    print("[]")
+"""
+    ensure_colab_token_from_env()
+    proc = subprocess.run([py_bin, "-c", script], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return []
+    for line in reversed(proc.stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("["):
+            try:
+                data = json.loads(s)
+                if isinstance(data, list):
+                    return [str(x) for x in data]
+            except Exception:
+                pass
+    return []
+
+
+def adopt_untracked_assignment(
+    session: str = DEFAULT_SESSION,
+    *,
+    endpoint: str = "",
+    accelerator: Optional[str] = None,
+    exclude_endpoints: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Adopt an existing server-side Colab runtime (e.g. Web UI L4/A100 or delayed 503 VM) into local StateStore."""
+    py_bin = find_colab_python()
+    norm_acc = normalize_gpu(accelerator) if accelerator else None
+    excluded = list(exclude_endpoints or [])
+    script = f"""
+import json
+from colab_cli.common import state
+from colab_cli.state import SessionState
+
+session_name = {session!r}
+wanted_ep = {endpoint!r}
+wanted_acc = {norm_acc!r}
+excluded = set({excluded!r})
+
+local_sessions, assignments = state.sync_sessions()
+tracked_eps = {{s.endpoint for s in local_sessions.values()}}
+
+candidates = []
+for a in assignments:
+    if wanted_ep:
+        if a.endpoint == wanted_ep:
+            candidates.append(a)
+        continue
+    if a.endpoint in excluded or a.endpoint in tracked_eps:
+        continue
+    if wanted_acc and a.accelerator.value.upper() != wanted_acc:
+        continue
+    candidates.append(a)
+
+if not candidates:
+    print("__ADOPT__:null")
+else:
+    chosen = candidates[0]
+    shape_name = getattr(chosen.machine_shape, "name", str(chosen.machine_shape))
+    variant_name = getattr(chosen.variant, "name", str(chosen.variant))
+    acc_name = getattr(chosen.accelerator, "value", str(chosen.accelerator))
+    s = SessionState(
+        name=session_name,
+        token=chosen.runtime_proxy_info.token,
+        url=chosen.runtime_proxy_info.url,
+        endpoint=chosen.endpoint,
+        token_expires_at=chosen.runtime_proxy_info.expires_at(),
+        variant=variant_name,
+        accelerator=acc_name,
+        machine_shape=shape_name,
+    )
+    state.store.add(s)
+    print("__ADOPT__:" + json.dumps({{
+        "session": session_name,
+        "endpoint": chosen.endpoint,
+        "accelerator": acc_name,
+        "variant": variant_name,
+        "machine_shape": shape_name,
+    }}))
+"""
+    ensure_colab_token_from_env()
+    proc = subprocess.run([py_bin, "-c", script], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return None
+    for line in reversed(proc.stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("__ADOPT__:"):
+            payload = s[len("__ADOPT__:"):].strip()
+            return None if payload == "null" else json.loads(payload)
+    return None
+
+
+def cmd_attach(
+    *,
+    session: str = DEFAULT_SESSION,
+    endpoint: str = "",
+    accelerator: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Attach an untracked running Colab runtime (e.g. opened in browser Web UI) to a local session name."""
+    adopted = adopt_untracked_assignment(
+        session=session,
+        endpoint=endpoint,
+        accelerator=accelerator,
+    )
+    if not adopted:
+        raise RuntimeError(
+            "目前 Colab 後端沒有可認領的未追蹤執行階段（請先確認 `colab sessions` 或已在網頁版連上 GPU）。"
+        )
+    return {"status": "attached", **adopted}
+
+
 def ensure_session(
     session: str = DEFAULT_SESSION,
     *,
     gpu: Optional[str] = "L4",
     high_mem: bool = False,
+    reconcile_delays: Tuple[int, ...] = (5, 8, 10, 12),
 ) -> Dict[str, Any]:
-    """Reuse an active session or provision a new Colab runtime with the requested GPU."""
+    """Reuse an active session or provision a new Colab runtime with Issue #398 503 reconciliation."""
     cancel_idle_watchdog(session)
     norm_gpu = normalize_gpu(gpu)
     if is_session_active(session):
         return {"session": session, "created": False, "gpu": norm_gpu or "EXISTING"}
 
+    known_endpoints = _list_server_endpoints()
     cmd = ["new", "-s", session]
     if norm_gpu:
         cmd.extend(["--gpu", norm_gpu])
     if high_mem:
         cmd.append("--high-mem")
-    run_colab(cmd, check=True)
-    return {"session": session, "created": True, "gpu": norm_gpu or "CPU"}
+
+    # Use COLAB_CLI_ASSIGN_RETRIES=0 so google-colab-cli v0.8.1 does not mint a duplicate
+    # notebook hash after a 30s edge-proxy HTTP 503 (upstream Issue #398 / PR #399).
+    try:
+        run_colab(cmd, check=True, extra_env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
+        return {"session": session, "created": True, "gpu": norm_gpu or "CPU"}
+    except RuntimeError as exc:
+        msg = str(exc)
+        uncertain = any(code in msg for code in ("503", "502", "504", "412", "ReadTimeout", "Connection"))
+        if not uncertain:
+            raise
+        for delay in reconcile_delays:
+            time.sleep(delay)
+            adopted = adopt_untracked_assignment(
+                session=session,
+                accelerator=norm_gpu,
+                exclude_endpoints=known_endpoints,
+            )
+            if adopted:
+                return {
+                    "session": session,
+                    "created": True,
+                    "reconciled_after_503": True,
+                    "gpu": adopted.get("accelerator") or norm_gpu or "CPU",
+                    "endpoint": adopted.get("endpoint"),
+                }
+        raise
 
 
 def sync_hf_token_to_colab(
@@ -1542,6 +1694,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tr.add_argument("--keep", action="store_true", help="Keep Colab VM alive after training (default: auto-stop)")
     p_tr.add_argument("--repo-url", default=DEFAULT_REPO_URL)
 
+    p_att = sub.add_parser("attach", help="Adopt an existing untracked Colab runtime (e.g. Web UI L4/A100 or delayed 503 VM)")
+    p_att.add_argument("-s", "--session", default=DEFAULT_SESSION)
+    p_att.add_argument("--endpoint", default="", help="Optional server endpoint ID from `colab sessions`")
+    p_att.add_argument("--gpu", default="", help="Optional accelerator filter (e.g. L4, A100)")
+
     p_stop = sub.add_parser("stop", help="Stop Colab session and verify 0 active assignments")
     p_stop.add_argument("-s", "--session", default=DEFAULT_SESSION)
     p_stop.add_argument("--all", action="store_true", dest="stop_all")
@@ -1623,6 +1780,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             drive_backend=args.drive_backend,
             rclone_remote=args.rclone_remote,
             repo_url=args.repo_url,
+        )
+    elif args.command == "attach":
+        out = cmd_attach(
+            session=args.session,
+            endpoint=args.endpoint,
+            accelerator=args.gpu or None,
         )
     elif args.command == "stop":
         out = cmd_stop(session=args.session, stop_all=args.stop_all)
