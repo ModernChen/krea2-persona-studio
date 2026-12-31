@@ -791,11 +791,13 @@ def bootstrap_colab_env(
     session: str,
     *,
     repo_url: str = DEFAULT_REPO_URL,
+    repo_branch: Optional[str] = None,
     install_infer_deps: bool = True,
     hf_token: str = "",
     storage: Optional[DriveStorage] = None,
 ) -> Dict[str, Any]:
     """Idempotently sync krea2-persona-studio, install inference deps, and log into Hugging Face."""
+    branch = (repo_branch or os.environ.get("KREA2_REPO_BRANCH") or "main").strip()
     has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage)
     code = f"""
 import importlib.util, json, os, subprocess, sys
@@ -813,10 +815,12 @@ if os.path.isfile("/content/.hf_token"):
 
 repo_dir = "/content/krea2-persona-studio"
 repo_url = {repo_url!r}
+repo_branch = {branch!r}
 if os.path.isdir(os.path.join(repo_dir, ".git")):
-    subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=False)
+    subprocess.run(["git", "-C", repo_dir, "fetch", "--depth=1", "origin", repo_branch], check=False)
+    subprocess.run(["git", "-C", repo_dir, "checkout", "-B", repo_branch, f"origin/{{repo_branch}}"], check=False)
 else:
-    subprocess.run(["git", "clone", "--depth=1", repo_url, repo_dir], check=True)
+    subprocess.run(["git", "clone", "--depth=1", "--branch", repo_branch, repo_url, repo_dir], check=True)
 
 if repo_dir not in sys.path:
     sys.path.insert(0, repo_dir)
@@ -826,10 +830,10 @@ if {bool(install_infer_deps)!r}:
     def _has(name):
         return importlib.util.find_spec(name) is not None
 
-    need = not (_has("diffusers") and _has("peft") and _has("hf_transfer") and _has("accelerate") and _has("safetensors"))
+    need = not (_has("diffusers") and _has("peft") and _has("hf_transfer") and _has("accelerate") and _has("safetensors") and _has("sentencepiece"))
     if not need:
         try:
-            from diffusers import Krea2Pipeline  # noqa: F401
+            from diffusers import Krea2Pipeline, ZImagePipeline  # noqa: F401
         except Exception:
             need = True
 
@@ -838,6 +842,7 @@ if {bool(install_infer_deps)!r}:
             "git+https://github.com/huggingface/diffusers.git",
             "transformers", "accelerate", "safetensors", "peft",
             "huggingface_hub", "hf_transfer", "pillow", "pyyaml",
+            "sentencepiece", "protobuf",
         ]
         try:
             subprocess.run(["uv", "pip", "install", "--system", "-q", "-U", *pkgs], check=True)
