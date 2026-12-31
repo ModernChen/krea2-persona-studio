@@ -1508,7 +1508,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_gen.add_argument("-s", "--session", default=DEFAULT_SESSION)
     p_gen.add_argument("--gpu", default="L4", help="GPU to allocate if session is not running")
     p_gen.add_argument("--high-mem", action="store_true")
-    p_gen.add_argument("--model", default="turbo", help="turbo | raw | HF repo id")
+    p_gen.add_argument(
+        "--model",
+        default="turbo",
+        help="turbo | raw | flux2-klein | z-image-turbo | qwen-image-turbo | HF repo id",
+    )
     p_gen.add_argument("--resolution", default="896x1152")
     p_gen.add_argument("--num-images", type=int, default=2)
     p_gen.add_argument("--lora", default="", help="Drive LoRA name/project/ID, local path, or /content/... path")
