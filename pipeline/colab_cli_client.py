@@ -244,6 +244,7 @@ def run_colab(
     proc = subprocess.run(
         [colab_bin, *args],
         input=stdin_text,
+        stdin=subprocess.DEVNULL if stdin_text is None else None,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -539,14 +540,15 @@ def resolve_hf_token(explicit: str = "", *, storage: Optional[DriveStorage] = No
 # ---------------------------------------------------------------------------
 
 
-def colab_exec_python(session: str, code: str, *, timeout: int = 0) -> str:
-    """Execute Python code on the Colab kernel using a temp `.py` file with `--timeout`."""
+def colab_exec_python(session: str, code: str, *, timeout: int = 300) -> str:
+    """Execute Python code on the Colab kernel using a temp `.py` file with an idle `--timeout`."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", encoding="utf-8", delete=False) as tf:
         tf.write(code)
         script_path = tf.name
     try:
+        effective_timeout = 300 if timeout == 0 else timeout
         proc = run_colab(
-            ["exec", "-s", session, "--timeout", str(timeout), "-f", script_path],
+            ["exec", "-s", session, "--timeout", str(effective_timeout), "-f", script_path],
             check=True,
         )
         return proc.stdout
@@ -751,6 +753,7 @@ def ensure_session(
     high_mem: bool = False,
 ) -> Dict[str, Any]:
     """Reuse an active session or provision a new Colab runtime with the requested GPU."""
+    cancel_idle_watchdog(session)
     norm_gpu = normalize_gpu(gpu)
     if is_session_active(session):
         return {"session": session, "created": False, "gpu": norm_gpu or "EXISTING"}
@@ -791,11 +794,13 @@ def bootstrap_colab_env(
     session: str,
     *,
     repo_url: str = DEFAULT_REPO_URL,
+    repo_branch: Optional[str] = None,
     install_infer_deps: bool = True,
     hf_token: str = "",
     storage: Optional[DriveStorage] = None,
 ) -> Dict[str, Any]:
     """Idempotently sync krea2-persona-studio, install inference deps, and log into Hugging Face."""
+    branch = (repo_branch or os.environ.get("KREA2_REPO_BRANCH") or "main").strip()
     has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage)
     code = f"""
 import importlib.util, json, os, subprocess, sys
@@ -813,10 +818,12 @@ if os.path.isfile("/content/.hf_token"):
 
 repo_dir = "/content/krea2-persona-studio"
 repo_url = {repo_url!r}
+repo_branch = {branch!r}
 if os.path.isdir(os.path.join(repo_dir, ".git")):
-    subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=False)
+    subprocess.run(["git", "-C", repo_dir, "fetch", "--depth=1", "origin", repo_branch], check=False)
+    subprocess.run(["git", "-C", repo_dir, "checkout", "-B", repo_branch, f"origin/{{repo_branch}}"], check=False)
 else:
-    subprocess.run(["git", "clone", "--depth=1", repo_url, repo_dir], check=True)
+    subprocess.run(["git", "clone", "--depth=1", "--branch", repo_branch, repo_url, repo_dir], check=True)
 
 if repo_dir not in sys.path:
     sys.path.insert(0, repo_dir)
@@ -826,10 +833,10 @@ if {bool(install_infer_deps)!r}:
     def _has(name):
         return importlib.util.find_spec(name) is not None
 
-    need = not (_has("diffusers") and _has("peft") and _has("hf_transfer") and _has("accelerate") and _has("safetensors"))
+    need = not (_has("diffusers") and _has("peft") and _has("hf_transfer") and _has("accelerate") and _has("safetensors") and _has("sentencepiece"))
     if not need:
         try:
-            from diffusers import Krea2Pipeline  # noqa: F401
+            from diffusers import Krea2Pipeline, ZImagePipeline  # noqa: F401
         except Exception:
             need = True
 
@@ -838,6 +845,7 @@ if {bool(install_infer_deps)!r}:
             "git+https://github.com/huggingface/diffusers.git",
             "transformers", "accelerate", "safetensors", "peft",
             "huggingface_hub", "hf_transfer", "pillow", "pyyaml",
+            "sentencepiece", "protobuf",
         ]
         try:
             subprocess.run(["uv", "pip", "install", "--system", "-q", "-U", *pkgs], check=True)
@@ -873,6 +881,9 @@ print({_BOOTSTRAP_PREFIX!r} + json.dumps({{
     out = colab_exec_python(session, code, timeout=0)
     info = _extract_marked_json(out, _BOOTSTRAP_PREFIX)
     info["hf_token_synced"] = has_token
+    if info.get("installed_now"):
+        run_colab(["restart-kernel", "-s", session], check=False)
+        info["kernel_restarted"] = True
     return info
 
 

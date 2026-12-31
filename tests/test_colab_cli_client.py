@@ -67,6 +67,25 @@ class TestColabCliClientParsers(unittest.TestCase):
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["name"], "krea2")
 
+    def test_multi_model_presets_and_aliases(self) -> None:
+        from pipeline.infer import resolve_model_preset
+
+        z = resolve_model_preset("z-image-turbo")
+        self.assertEqual(z["repo_id"], "Tongyi-MAI/Z-Image-Turbo")
+        self.assertEqual(z["pipeline_class"], "ZImagePipeline")
+        self.assertFalse(z["gated"])
+        self.assertEqual(resolve_model_preset("zit")["repo_id"], "Tongyi-MAI/Z-Image-Turbo")
+
+        q = resolve_model_preset("qwen-image-turbo")
+        self.assertEqual(q["repo_id"], "Qwen/Qwen-Image-2.1-Turbo")
+        self.assertIsNone(q["default_guidance"])
+        self.assertFalse(q["gated"])
+
+        f = resolve_model_preset("flux2-klein")
+        self.assertEqual(f["repo_id"], "black-forest-labs/FLUX.2-klein-4B")
+        self.assertEqual(f["default_steps"], 4)
+        self.assertFalse(f["gated"])
+
 
 class TestDriveStorageDualBackend(unittest.TestCase):
     def test_auto_detection_prefers_gdrive_then_rclone_then_none(self) -> None:

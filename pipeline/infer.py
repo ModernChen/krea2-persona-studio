@@ -13,29 +13,81 @@ from .config import detect_gpu
 MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
     "turbo": {
         "repo_id": "krea/Krea-2-Turbo",
+        "pipeline_class": "Krea2Pipeline",
         "default_steps": 8,
         "default_guidance": 0.0,
+        "vram_full_gb": 38.0,
+        "gated": True,
     },
     "raw": {
         "repo_id": "krea/Krea-2-Raw",
+        "pipeline_class": "Krea2Pipeline",
         "default_steps": 28,
         "default_guidance": 4.0,
+        "vram_full_gb": 38.0,
+        "gated": True,
     },
+    "z-image-turbo": {
+        "repo_id": "Tongyi-MAI/Z-Image-Turbo",
+        "pipeline_class": "ZImagePipeline",
+        "default_steps": 9,  # 9 steps == 8 DiT forwards per official model card
+        "default_guidance": 0.0,
+        "vram_full_gb": 18.0,
+        "gated": False,
+    },
+    "qwen-image-turbo": {
+        "repo_id": "Qwen/Qwen-Image-2.1-Turbo",
+        "pipeline_class": "QwenImage21Pipeline",
+        "default_steps": 8,
+        "default_guidance": None,  # Uses checkpoint's built-in schedule
+        "vram_full_gb": 38.0,
+        "gated": False,
+    },
+    "flux2-klein": {
+        "repo_id": "black-forest-labs/FLUX.2-klein-4B",
+        "pipeline_class": "Flux2KleinPipeline",
+        "default_steps": 4,
+        "default_guidance": 1.0,
+        "vram_full_gb": 18.0,
+        "vram_offload_gb": 12.0,
+        "gated": False,
+    },
+}
+
+MODEL_ALIASES: Dict[str, str] = {
+    "zimage": "z-image-turbo",
+    "zit": "z-image-turbo",
+    "z-image": "z-image-turbo",
+    "qwen": "qwen-image-turbo",
+    "qwen-image": "qwen-image-turbo",
+    "qwen21": "qwen-image-turbo",
+    "flux2": "flux2-klein",
+    "klein": "flux2-klein",
+    "krea2": "turbo",
+    "krea2-turbo": "turbo",
+    "krea2-raw": "raw",
 }
 
 
 def resolve_model_preset(model: str) -> Dict[str, Any]:
     key = (model or "turbo").strip().lower()
+    key = MODEL_ALIASES.get(key, key)
     if key in MODEL_PRESETS:
         return dict(MODEL_PRESETS[key])
     if "/" in model:
         is_turbo = "turbo" in key
+        is_klein = "klein" in key
         return {
             "repo_id": model.strip(),
-            "default_steps": 8 if is_turbo else 28,
-            "default_guidance": 0.0 if is_turbo else 4.0,
+            "pipeline_class": "AutoPipelineForText2Image",
+            "default_steps": 4 if is_klein else (8 if is_turbo else 28),
+            "default_guidance": 1.0 if is_klein else (0.0 if is_turbo else 4.0),
+            "vram_full_gb": 38.0,
+            "vram_offload_gb": 12.0 if is_klein else 18.0,
+            "gated": False,
         }
-    raise ValueError(f"不支援的模型選項：{model}，請使用 'turbo'、'raw' 或完整 Hugging Face Repo ID。")
+    supported = ", ".join(MODEL_PRESETS.keys())
+    raise ValueError(f"不支援的模型選項：{model}，可用預設：{supported}，或完整 Hugging Face Repo ID。")
 
 
 def parse_resolution(res: str) -> Tuple[int, int]:
@@ -50,33 +102,50 @@ def parse_resolution(res: str) -> Tuple[int, int]:
     return w, h
 
 
-def optimize_krea2_memory(pipe: Any, *, vram_gb: float, dtype: Any) -> str:
-    """Configure Krea2Pipeline VRAM strategy for A100 (>=38GB), L4 (22-24GB), and <=16GB GPUs."""
+def optimize_krea2_memory(
+    pipe: Any,
+    *,
+    vram_gb: float,
+    dtype: Any,
+    vram_full_gb: float = 38.0,
+    vram_offload_gb: float = 18.0,
+) -> str:
+    """Configure Diffusers VRAM strategy for A100 (>=38GB), L4 (22-24GB), and <=16GB GPUs."""
     import torch
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-    if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-        pipe.vae.enable_tiling()
-
-    if vram_gb >= 38.0:
+    if vram_gb >= vram_full_gb:
+        if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+            pipe.vae.enable_tiling()
         pipe.to("cuda")
         return "full_gpu_bf16"
 
-    # L4 (22GB) / 24GB GPUs: Krea 2 is 12.9B (~25.8GB bf16).
-    # FP8 layerwise weight casting cuts transformer VRAM to ~13GB while computing in bf16.
+    # L4 (22GB) / 24GB GPUs for 12B+ models: FP8 layerwise weight casting cuts transformer VRAM ~50%.
     if vram_gb >= 18.0 and hasattr(pipe, "transformer") and hasattr(pipe.transformer, "enable_layerwise_casting"):
         try:
             pipe.transformer.enable_layerwise_casting(
                 storage_dtype=torch.float8_e4m3fn,
                 compute_dtype=dtype,
             )
+            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
             pipe.enable_model_cpu_offload()
             return "fp8_layerwise_casting+model_offload"
         except Exception as exc:
-            print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 group offload...", flush=True)
+            print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 model_cpu_offload...", flush=True)
 
-    # <=16GB GPUs or fallback: block-level group offloading -> sequential offload
+    # Use model_cpu_offload when the largest component fits in VRAM (e.g. 4B FLUX.2-klein on 14.6GB T4)
+    if vram_gb >= vram_offload_gb and hasattr(pipe, "enable_model_cpu_offload"):
+        try:
+            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            pipe.enable_model_cpu_offload()
+            return "model_cpu_offload"
+        except Exception as exc:
+            print(f"⚠️ model_cpu_offload 不可用（{exc}），改用 group offload...", flush=True)
+
+    # Note: do NOT combine vae.enable_tiling() + use_stream=True with group offload (causes CPU/CUDA device mismatch in tiled_decode)
     if hasattr(pipe, "enable_group_offload"):
         try:
             pipe.enable_group_offload(
@@ -84,7 +153,7 @@ def optimize_krea2_memory(pipe: Any, *, vram_gb: float, dtype: Any) -> str:
                 offload_device=torch.device("cpu"),
                 offload_type="block_level",
                 num_blocks_per_group=1,
-                use_stream=True,
+                use_stream=False,
                 low_cpu_mem_usage=True,
             )
             return "block_group_offload"
@@ -95,26 +164,49 @@ def optimize_krea2_memory(pipe: Any, *, vram_gb: float, dtype: Any) -> str:
     return "sequential_cpu_offload"
 
 
+def _load_diffusers_pipeline(repo_id: str, pipeline_class_name: str, dtype: Any) -> Any:
+    """Resolve and load the requested Diffusers pipeline class, falling back to AutoPipelineForText2Image."""
+    import diffusers
+
+    pipe_cls = getattr(diffusers, pipeline_class_name, None)
+    if pipe_cls is None:
+        pipe_cls = diffusers.AutoPipelineForText2Image
+    try:
+        return pipe_cls.from_pretrained(repo_id, torch_dtype=dtype)
+    except TypeError:
+        return pipe_cls.from_pretrained(repo_id, dtype=dtype)
+
+
 class Krea2Generator:
-    """Reusable Krea 2 inference engine designed for fast iterative generation in Colab or local GPU."""
+    """Reusable multi-model photorealistic inference engine (Krea 2, Z-Image-Turbo, Qwen-Image, FLUX.2)."""
 
     def __init__(self, model: str = "turbo") -> None:
         import torch
-        from diffusers import Krea2Pipeline
 
         preset = resolve_model_preset(model)
         self.repo_id: str = preset["repo_id"]
+        self.pipeline_class: str = str(preset.get("pipeline_class") or "AutoPipelineForText2Image")
         self.default_steps: int = preset["default_steps"]
-        self.default_guidance: float = preset["default_guidance"]
+        self.default_guidance: Optional[float] = preset.get("default_guidance")
+        self.vram_full_gb: float = float(preset.get("vram_full_gb") or 38.0)
+        self.vram_offload_gb: float = float(preset.get("vram_offload_gb") or 18.0)
 
         gpu_name, vram_gb, is_high_vram = detect_gpu()
         self.is_high_vram = is_high_vram
-        self.gen_device = "cuda" if is_high_vram else "cpu"
-        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        # Modern DiT + LLM text-encoder pipelines (Krea 2, Z-Image, Qwen-Image, FLUX.2)
+        # overflow to NaN (all-black images) in float16; always prefer bfloat16 when supported.
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
 
-        print(f"⬇️ 載入 {self.repo_id}（GPU: {gpu_name}, {vram_gb:.1f} GB, dtype={dtype}）...")
-        self.pipe = Krea2Pipeline.from_pretrained(self.repo_id, torch_dtype=dtype)
-        self.memory_mode = optimize_krea2_memory(self.pipe, vram_gb=vram_gb, dtype=dtype)
+        print(f"⬇️ 載入 {self.repo_id}（{self.pipeline_class} | GPU: {gpu_name}, {vram_gb:.1f} GB, dtype={dtype}）...")
+        self.pipe = _load_diffusers_pipeline(self.repo_id, self.pipeline_class, dtype)
+        self.memory_mode = optimize_krea2_memory(
+            self.pipe,
+            vram_gb=vram_gb,
+            dtype=dtype,
+            vram_full_gb=self.vram_full_gb,
+            vram_offload_gb=self.vram_offload_gb,
+        )
+        self.gen_device = "cuda" if self.memory_mode == "full_gpu_bf16" else "cpu"
 
         self._loaded_lora_path: Optional[str] = None
         self._loaded_lora_weight: float = 0.0
@@ -158,13 +250,18 @@ class Krea2Generator:
         prefix: str = "krea2",
     ) -> List[Dict[str, Any]]:
         """Generate one or more images, optionally saving PNGs + metadata JSON to output_dir."""
+        import inspect
         import torch
 
         if not prompt or not prompt.strip():
             raise ValueError("❌ 請輸入生圖提示詞 (prompt)。")
 
         use_steps = int(steps) if steps is not None and int(steps) > 0 else self.default_steps
-        use_cfg = float(guidance_scale) if guidance_scale is not None and float(guidance_scale) >= 0 else self.default_guidance
+        use_cfg: Optional[float] = (
+            float(guidance_scale)
+            if guidance_scale is not None and float(guidance_scale) >= 0
+            else self.default_guidance
+        )
         count = max(1, min(16, int(num_images)))
 
         if output_dir:
@@ -173,19 +270,26 @@ class Krea2Generator:
         base_seed = int(seed) if int(seed) >= 0 else random.randint(1, 2_147_483_640)
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         results: List[Dict[str, Any]] = []
+        call_params = set(inspect.signature(self.pipe.__call__).parameters.keys())
 
         for idx in range(count):
             cur_seed = base_seed + idx
             gen = torch.Generator(device=self.gen_device).manual_seed(cur_seed)
             t0 = time.time()
-            img = self.pipe(
-                prompt=prompt.strip(),
-                width=int(width),
-                height=int(height),
-                num_inference_steps=use_steps,
-                guidance_scale=use_cfg,
-                generator=gen,
-            ).images[0]
+            pipe_kwargs: Dict[str, Any] = {
+                "prompt": prompt.strip(),
+                "width": int(width),
+                "height": int(height),
+                "generator": gen,
+            }
+            if "num_inference_steps" in call_params:
+                pipe_kwargs["num_inference_steps"] = use_steps
+            if use_cfg is not None and "guidance_scale" in call_params:
+                pipe_kwargs["guidance_scale"] = use_cfg
+            if "use_kv_cache" in call_params:
+                pipe_kwargs["use_kv_cache"] = True
+
+            img = self.pipe(**pipe_kwargs).images[0]
             elapsed = round(time.time() - t0, 2)
 
             saved_path = None
