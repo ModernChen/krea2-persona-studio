@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from pipeline import colab_cli_client as mod
@@ -85,6 +86,41 @@ class TestColabCliClientParsers(unittest.TestCase):
         self.assertEqual(f["repo_id"], "black-forest-labs/FLUX.2-klein-4B")
         self.assertEqual(f["default_steps"], 4)
         self.assertFalse(f["gated"])
+
+    def test_ui_gradio_exposes_all_model_presets_and_defaults(self) -> None:
+        from pipeline.infer import MODEL_PRESETS
+        from pipeline.ui_gradio import MODEL_LABELS, get_model_ui_defaults, normalize_ui_model_key
+
+        self.assertEqual(set(MODEL_LABELS.values()), set(MODEL_PRESETS.keys()))
+
+        self.assertEqual(normalize_ui_model_key("klein"), "flux2-klein")
+        self.assertEqual(normalize_ui_model_key("zit"), "z-image-turbo")
+        self.assertEqual(normalize_ui_model_key("qwen"), "qwen-image-turbo")
+
+        steps_k, cfg_k, hint_k = get_model_ui_defaults("flux2-klein")
+        self.assertEqual(steps_k, 4)
+        self.assertEqual(cfg_k, 1.0)
+        self.assertIn("無法直接載入 Krea-2 人物 LoRA", hint_k)
+
+        steps_q, cfg_q, _ = get_model_ui_defaults("qwen-image-turbo")
+        self.assertEqual(steps_q, 8)
+        self.assertEqual(cfg_q, -1.0)
+
+        steps_t, cfg_t, hint_t = get_model_ui_defaults("turbo")
+        self.assertEqual(steps_t, 8)
+        self.assertEqual(cfg_t, 0.0)
+        self.assertIn("完整相容", hint_t)
+
+    def test_inference_notebook_valid_and_supports_open_models(self) -> None:
+        nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "Krea2_Colab_Inference.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        self.assertGreaterEqual(len(code_cells), 1)
+        src = "".join(code_cells[0]["source"])
+        compile(src, str(nb_path), "exec")
+        for preset in ("turbo", "raw", "flux2-klein", "z-image-turbo", "qwen-image-turbo"):
+            self.assertIn(f'"{preset}"', src)
+        self.assertIn("needs_gated_token", src)
 
 
 class TestDriveStorageDualBackend(unittest.TestCase):

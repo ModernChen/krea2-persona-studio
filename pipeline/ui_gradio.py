@@ -8,7 +8,7 @@ import os
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-from .infer import Krea2Generator, parse_resolution
+from .infer import Krea2Generator, MODEL_ALIASES, MODEL_PRESETS, parse_resolution, resolve_model_preset
 
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive/Krea2_AutoPipeline"
 
@@ -21,9 +21,52 @@ ASPECT_PRESETS: Dict[str, str] = {
 }
 
 MODEL_LABELS: Dict[str, str] = {
-    "⚡ Krea-2-Turbo（8 步極速・推薦）": "turbo",
-    "🎨 Krea-2-Raw（28 步精細）": "raw",
+    "⚡ Krea-2-Turbo（8 步・L4 FP8・推薦搭配人物 LoRA）": "turbo",
+    "🎨 Krea-2-Raw（28 步精細・搭配人物 LoRA）": "raw",
+    "🚀 FLUX.2-klein-4B（4 步極速・少 B 全駐 L4・免 LoRA 試構圖）": "flux2-klein",
+    "✨ Z-Image-Turbo（9 步寫實・6B 全駐 L4・免 LoRA）": "z-image-turbo",
+    "🖼️ Qwen-Image-2.1-Turbo（8 步・大 B 降顯存・免 Token）": "qwen-image-turbo",
 }
+
+KREA2_MODEL_KEYS = {"turbo", "raw"}
+
+
+def normalize_ui_model_key(model_or_label: str) -> str:
+    """Resolve a Gradio radio label, preset key, or alias to a canonical MODEL_PRESETS key."""
+    raw = (model_or_label or "turbo").strip()
+    if raw in MODEL_LABELS:
+        return MODEL_LABELS[raw]
+    lowered = raw.lower()
+    canonical = MODEL_ALIASES.get(lowered, lowered)
+    return canonical if canonical in MODEL_PRESETS else "turbo"
+
+
+def get_model_ui_defaults(model_or_label: str) -> Tuple[int, float, str]:
+    """Return (default_steps, slider_cfg, model_hint_markdown) for a model label/key.
+
+    A slider_cfg of -1.0 signals 'use checkpoint built-in guidance schedule' (passes None to pipeline).
+    """
+    key = normalize_ui_model_key(model_or_label)
+    preset = resolve_model_preset(key)
+    steps = int(preset["default_steps"])
+    raw_cfg = preset.get("default_guidance")
+    slider_cfg = -1.0 if raw_cfg is None else float(raw_cfg)
+
+    if key in KREA2_MODEL_KEYS:
+        hint = (
+            "💡 **Krea 2 底模**：完整相容你訓練的 Krea-2 人物 LoRA（L4 自動啟用 FP8 降顯存，A100 走原生 BF16）。"
+        )
+    elif key in ("flux2-klein", "z-image-turbo"):
+        hint = (
+            "🚀 **少 B 輕量底模（L4 全駐 VRAM 免搬運）**：適合免 LoRA 快速試 Prompt／抽構圖；"
+            "注意：**無法直接載入 Krea-2 人物 LoRA**，使用前建議上方 LoRA 保持「不使用 LoRA」。"
+        )
+    else:
+        hint = (
+            "🖼️ **開放式大 B 底模（免 HF Token）**：CFG 預設 `-1`（使用模型內建排程）；"
+            "注意：**無法直接載入 Krea-2 人物 LoRA**。"
+        )
+    return steps, slider_cfg, hint
 
 SCENE_PRESETS: List[Tuple[str, str]] = [
     (
@@ -335,10 +378,7 @@ def create_gradio_app(
         return path, new_trig, new_subj, hint
 
     def on_model_change(model_label: str):
-        key = MODEL_LABELS.get(model_label, "turbo")
-        if key == "turbo":
-            return 8, 0.0
-        return 28, 4.0
+        return get_model_ui_defaults(model_label)
 
     def on_generate(
         prompt: str,
@@ -357,8 +397,9 @@ def create_gradio_app(
         if not prompt or not prompt.strip():
             raise gr.Error("請先輸入生圖提示詞，或點選下方的一鍵場景模板！")
 
-        model_key = MODEL_LABELS.get(model_label, "turbo")
+        model_key = normalize_ui_model_key(model_label)
         effective_lora = (custom_lora_path or "").strip() or runtime_state["lora_map"].get(lora_label, "")
+        effective_cfg = None if float(cfg_scale) < 0 else float(cfg_scale)
         width, height = parse_resolution(ASPECT_PRESETS.get(aspect_label, "1024x1024"))
         target_dir = (save_dir or resolved_out_dir).strip()
 
@@ -374,7 +415,7 @@ def create_gradio_app(
                 height=height,
                 num_images=int(num_images),
                 steps=int(steps),
-                guidance_scale=float(cfg_scale),
+                guidance_scale=effective_cfg,
                 seed=int(seed),
                 output_dir=target_dir,
                 prefix="krea2_studio",
@@ -395,7 +436,7 @@ def create_gradio_app(
         lora_note = os.path.basename(effective_lora) if effective_lora else "無（純底模）"
         status_md = (
             f"✅ **生成完成！** 共 {len(results)} 張（總耗時 `{total_sec:.1f}s`）｜"
-            f"模型：`{engine.repo_id}`｜LoRA：`{lora_note}`｜Seeds：`{', '.join(seeds_used)}`\n\n"
+            f"模型：`{engine.repo_id}`（`{engine.memory_mode}`）｜LoRA：`{lora_note}`｜Seeds：`{', '.join(seeds_used)}`\n\n"
             f"💾 已自動存檔至：`{target_dir}`"
         )
         progress(1.0, desc="完成！")
@@ -409,10 +450,12 @@ def create_gradio_app(
         items = list_history_images(target_dir)
         return items, f"📁 目錄 `{target_dir}` 共找到 {len(items)} 張近期作品。"
 
+    canonical_default_model = normalize_ui_model_key(default_model)
     default_model_label = next(
-        (lbl for lbl, k in MODEL_LABELS.items() if k == (default_model or "turbo").lower()),
+        (lbl for lbl, k in MODEL_LABELS.items() if k == canonical_default_model),
         list(MODEL_LABELS.keys())[0],
     )
+    init_steps, init_cfg, init_model_hint = get_model_ui_defaults(canonical_default_model)
     initial_lora_choices = list(runtime_state["lora_map"].keys())
 
     # Gradio 5 vs Gradio 6 compatibility for theme/css kwargs
@@ -516,6 +559,7 @@ def create_gradio_app(
                                 choices=list(MODEL_LABELS.keys()),
                                 value=default_model_label,
                             )
+                            model_hint = gr.Markdown(init_model_hint)
                             aspect_dropdown = gr.Dropdown(
                                 label="構圖比例",
                                 choices=list(ASPECT_PRESETS.keys()),
@@ -545,14 +589,14 @@ def create_gradio_app(
                                         minimum=4,
                                         maximum=40,
                                         step=1,
-                                        value=8 if default_model == "turbo" else 28,
+                                        value=init_steps,
                                     )
                                     cfg_slider = gr.Slider(
-                                        label="CFG 引導強度（Turbo 須保持 0.0）",
-                                        minimum=0.0,
+                                        label="CFG 引導強度（-1=模型內建｜Turbo=0.0｜FLUX.2-klein=1.0）",
+                                        minimum=-1.0,
                                         maximum=8.0,
                                         step=0.5,
-                                        value=0.0 if default_model == "turbo" else 4.0,
+                                        value=init_cfg,
                                     )
                                 custom_lora_box = gr.Textbox(
                                     label="自訂 LoRA 檔案路徑（選填，若留空則以上方下拉選單為準）",
@@ -603,7 +647,11 @@ def create_gradio_app(
             inputs=[lora_dropdown, trigger_box, subject_radio],
             outputs=[custom_lora_box, trigger_box, subject_radio, lora_info],
         )
-        model_radio.change(fn=on_model_change, inputs=[model_radio], outputs=[steps_slider, cfg_slider])
+        model_radio.change(
+            fn=on_model_change,
+            inputs=[model_radio],
+            outputs=[steps_slider, cfg_slider, model_hint],
+        )
         lock_seed_btn.click(fn=on_use_last_seed, outputs=[seed_number])
         generate_btn.click(
             fn=on_generate,
@@ -644,16 +692,20 @@ def launch_gradio_studio(
     """Pre-warm optional model, start Drive AI agent worker, and launch Gradio Studio + MCP cleanly."""
     import gradio as gr
 
+    canonical_default = normalize_ui_model_key(default_model)
     resolved_out_dir = output_dir or (
         os.path.join(DEFAULT_DRIVE_ROOT, "generated")
         if os.path.exists("/content/drive/MyDrive")
         else "/content/generated"
     )
-    demo, loader, shared_lock, unloader = create_gradio_app(default_model=default_model, output_dir=resolved_out_dir)
+    demo, loader, shared_lock, unloader = create_gradio_app(
+        default_model=canonical_default,
+        output_dir=resolved_out_dir,
+    )
 
     if preload_model:
         with shared_lock:
-            loader(default_model)
+            loader(canonical_default)
 
     # Path B: Start background Google Drive command queue worker sharing the exact same GPU model
     if enable_drive_agent and os.path.exists("/content/drive/MyDrive"):
@@ -666,7 +718,7 @@ def launch_gradio_studio(
             scan_loras_fn=scan_lora_catalog,
             queue_root=os.path.join(DEFAULT_DRIVE_ROOT, "agent_queue"),
             output_dir=resolved_out_dir,
-            default_model=default_model,
+            default_model=canonical_default,
         )
         worker.start()
 

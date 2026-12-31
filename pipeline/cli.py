@@ -94,13 +94,18 @@ def main(argv: List[str] | None = None) -> int:
     p_show = sub.add_parser("show-config", help="Print resolved JSON configuration")
     p_show.add_argument("--config", type=str, default=None, help="Path to config.json")
 
-    p_infer = sub.add_parser("infer", help="Generate images directly with Krea-2-Turbo or Krea-2-Raw (+ optional LoRA)")
+    p_infer = sub.add_parser("infer", help="Generate images directly with Krea 2 or open photorealistic presets (+ optional LoRA)")
     p_infer.add_argument("--prompt", type=str, required=True, help="Text prompt for image generation")
-    p_infer.add_argument("--model", type=str, default="turbo", help="Model preset: turbo | raw | HF repo id")
+    p_infer.add_argument(
+        "--model",
+        type=str,
+        default="turbo",
+        help="Model preset: turbo | raw | flux2-klein | z-image-turbo | qwen-image-turbo | HF repo id",
+    )
     p_infer.add_argument("--resolution", type=str, default="1024x1024", help="Output WxH, e.g. 1024x1024 or 896x1152")
     p_infer.add_argument("--num-images", type=int, default=1, help="Number of images to generate (1-16)")
-    p_infer.add_argument("--steps", type=int, default=None, help="Override inference steps (default: 8 turbo / 28 raw)")
-    p_infer.add_argument("--cfg", type=float, default=None, help="Override guidance scale (default: 0.0 turbo / 4.0 raw)")
+    p_infer.add_argument("--steps", type=int, default=None, help="Override inference steps (default: per-model preset)")
+    p_infer.add_argument("--cfg", type=float, default=None, help="Override guidance scale (default: per-model preset)")
     p_infer.add_argument("--seed", type=int, default=-1, help="Fixed seed (-1 for random)")
     p_infer.add_argument("--lora", type=str, default="", help="Optional path to .safetensors LoRA file")
     p_infer.add_argument("--lora-weight", type=float, default=0.95, help="LoRA adapter weight (default: 0.95)")
@@ -108,7 +113,12 @@ def main(argv: List[str] | None = None) -> int:
     p_infer.add_argument("--prefix", type=str, default="krea2", help="Filename prefix")
 
     p_ui = sub.add_parser("ui", help="Launch Krea 2 Gradio Studio WebUI (ideal for Colab)")
-    p_ui.add_argument("--model", type=str, default="turbo", help="Default model preset: turbo | raw")
+    p_ui.add_argument(
+        "--model",
+        type=str,
+        default="turbo",
+        help="Default model preset: turbo | raw | flux2-klein | z-image-turbo | qwen-image-turbo",
+    )
     p_ui.add_argument("--no-preload", action="store_true", help="Delay model loading until first generate click")
     p_ui.add_argument("--no-share", action="store_true", help="Disable public gradio.live link")
     p_ui.add_argument("--port", type=int, default=7860, help="Local Gradio server port")
