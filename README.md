@@ -32,7 +32,8 @@ krea2-persona-studio/
 │   ├── infer.py                   # 獨立推論引擎：Krea-2-Turbo / Raw 互動生圖 ＋ LoRA 熱插拔
 │   ├── ui_gradio.py               # Gradio 暗黑工作室網頁 ＋ 內建標準 MCP Server
 │   ├── agent_worker.py            # Colab 背景 AI 代操監聽器（Google Drive 指令佇列 ＋ 遠端關機）
-│   ├── agent_client.py            # AI 端命令列客戶端（查狀態、派發生圖、確認成品、遠端釋放 GPU）
+│   ├── agent_client.py            # AI 端命令列客戶端（Drive 佇列雙軌模式）
+│   ├── colab_cli_client.py        # 免開瀏覽器 Colab GPU 全自動控制器（google-colab-cli ＋ gdrive）
 │   └── cli.py                     # 統一命令列入口（支援 run / setup / infer / ui）
 ├── notebooks/
 │   ├── Krea2_Runner.ipynb         # 極簡 4-Cell Colab 訓練執行器（自動拉取最新 pipeline/）
@@ -80,3 +81,25 @@ npm start
 python3 -m pipeline.cli show-config
 python3 -m pipeline.cli run --config config.json --stages preprocess,caption
 ```
+
+### 免開瀏覽器全自動控制 Colab GPU（`google-colab-cli` 模式）
+
+透過官方 [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) ＋ `gdrive` CLI，無須手動開啟 Colab 網頁或點擊 `drive.mount()`，即可從終端機或 Antigravity 雲端對話自動開機、生圖／練 LoRA、將成品存回 `Krea2_AutoPipeline/` 並釋放 GPU：
+
+```bash
+# 查看登入狀態、Compute Units 餘額、活躍節點與 Drive 上可用 LoRA
+python3 -m pipeline.colab_cli_client status
+
+# 自動開 L4（或重用已載入模型的暖節點）生成圖片並存回 Drive
+python3 -m pipeline.colab_cli_client generate \
+  --prompt "editorial portrait of a Taiwanese woman at golden hour" \
+  --gpu L4 --model turbo --resolution 896x1152 --num-images 2
+
+# 遠端訓練 LoRA（預設跑完自動關機釋放 GPU）
+python3 -m pipeline.colab_cli_client train \
+  --project anna_v1 --trigger annk2 --subject woman --gpu A100
+
+# 立即關閉 Colab GPU 停止扣點
+python3 -m pipeline.colab_cli_client stop -s krea2
+```
+
