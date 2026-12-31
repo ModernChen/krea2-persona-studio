@@ -359,6 +359,59 @@ def parse_sessions(output: str) -> List[Dict[str, str]]:
     return entries
 
 
+_ORPHAN_ENDPOINT_PREFIX_RE = re.compile(r"\[\?\]\s+((?:gpu|tpu|cpu|m)-[A-Za-z0-9_.-]+)")
+_ORPHAN_ENDPOINT_ANYWHERE_RE = re.compile(r"\b((?:gpu|tpu|cpu|m)-[A-Za-z0-9_.-]{3,})\b")
+_ORPHAN_ENDPOINT_GENERIC_RE = re.compile(r"\[\?\]\s+([A-Za-z0-9][A-Za-z0-9_.-]{5,})")
+_ORPHAN_IGNORED_TOKENS = {"hardware", "standard", "high-ram", "variant", "endpoint", "session"}
+
+
+def extract_orphan_endpoints(output: str) -> List[str]:
+    """Extract untracked `[?]` orphan runtime endpoint IDs from `colab sessions` output.
+
+    Supports both 0.8.x single-line format:
+      `[?] gpu-g4-s-abc123 | Hardware: G4 | Shape: Standard | Variant: GPU`
+    and tabular/box-drawn formats:
+      `│ [?] │ L4 │ gpu-l4-s-abc123 │`
+    """
+    cleaned = _strip_keyring_warnings(output)
+    if not cleaned or "[?]" not in cleaned:
+        return []
+    endpoints: List[str] = []
+    seen = set()
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if "[?]" not in line:
+            continue
+        candidate = ""
+        m = _ORPHAN_ENDPOINT_PREFIX_RE.search(line)
+        if m:
+            candidate = m.group(1)
+        else:
+            m2 = _ORPHAN_ENDPOINT_ANYWHERE_RE.search(line)
+            if m2:
+                candidate = m2.group(1)
+            else:
+                m3 = _ORPHAN_ENDPOINT_GENERIC_RE.search(line)
+                if m3 and m3.group(1).lower() not in _ORPHAN_IGNORED_TOKENS:
+                    candidate = m3.group(1)
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            endpoints.append(candidate)
+    return endpoints
+
+
+def stop_orphan_endpoints(endpoints: List[str]) -> List[str]:
+    """Terminate untracked `[?]` orphan endpoints via `colab stop -s <endpoint>`."""
+    stopped: List[str] = []
+    for ep in endpoints:
+        if not ep:
+            continue
+        proc = run_colab(["stop", "-s", ep], check=False)
+        if proc.returncode == 0:
+            stopped.append(ep)
+    return stopped
+
+
 def get_local_sessions_json() -> Dict[str, Any]:
     path = os.path.expanduser("~/.config/colab-cli/sessions.json")
     if not os.path.exists(path):
@@ -923,6 +976,23 @@ def ensure_session(
                     "gpu": adopted.get("accelerator") or norm_gpu or "CPU",
                     "endpoint": adopted.get("endpoint"),
                 }
+        # Safety net: if adoption did not succeed, stop any newly-spawned `[?]` orphan VM so it never silently burns CU
+        known_set = set(known_endpoints)
+        sess_proc = run_colab(["sessions"], check=False)
+        if sess_proc.returncode == 0:
+            new_orphans = [
+                ep for ep in extract_orphan_endpoints(sess_proc.stdout) if ep not in known_set
+            ]
+            if new_orphans:
+                stopped = stop_orphan_endpoints(new_orphans)
+                print(
+                    f"🛡️ 503/412 認領失敗，已自動清理遺留孤兒 GPU 避免背景扣點：{', '.join(stopped or new_orphans)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise RuntimeError(
+                    f"{msg}\n🛡️ 已自動偵測並關機 503/412 遺留孤兒 GPU（避免背景扣點）：{', '.join(stopped or new_orphans)}"
+                ) from exc
         raise
 
 
@@ -1153,8 +1223,10 @@ def cmd_status(
         sess_proc = run_colab(["sessions"], check=False)
         if sess_proc.returncode == 0:
             parsed = parse_sessions(sess_proc.stdout)
+            orphans = extract_orphan_endpoints(sess_proc.stdout)
             local_map = get_local_sessions_json()
             out["sessions"] = parsed
+            out["orphan_endpoints"] = orphans
             out["session_online"] = (session in local_map) or any(s.get("name") == session for s in parsed)
             if session in local_map:
                 smeta = local_map[session]
@@ -1207,13 +1279,28 @@ def cmd_stop(*, session: str = DEFAULT_SESSION, stop_all: bool = False) -> Dict[
     proc = run_colab(args, check=False)
     verify = run_colab(["usage"], check=False)
     usage = parse_usage(verify.stdout) if verify.returncode == 0 else {}
-    return {
-        "status": "stopped" if proc.returncode == 0 else "warning",
+
+    stopped_orphans: List[str] = []
+    if stop_all and (usage.get("active_assignments") or 0) > 0:
+        sess_proc = run_colab(["sessions"], check=False)
+        if sess_proc.returncode == 0:
+            orphans = extract_orphan_endpoints(sess_proc.stdout)
+            if orphans:
+                stopped_orphans = stop_orphan_endpoints(orphans)
+                verify2 = run_colab(["usage"], check=False)
+                if verify2.returncode == 0:
+                    usage = parse_usage(verify2.stdout)
+
+    result: Dict[str, Any] = {
+        "status": "stopped" if (proc.returncode == 0 or bool(stopped_orphans)) else "warning",
         "session": "ALL" if stop_all else session,
         "output": _strip_keyring_warnings(proc.stdout or proc.stderr),
         "remaining_active_assignments": usage.get("active_assignments"),
         "balance_cu": usage.get("balance_cu"),
     }
+    if stopped_orphans:
+        result["stopped_orphans"] = stopped_orphans
+    return result
 
 
 def cmd_generate(

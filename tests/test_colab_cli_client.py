@@ -231,6 +231,74 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
         ):
             self.assertEqual(mod.resolve_hf_token(), "hf_valid_token_abc")
 
+    def test_extract_orphan_endpoints_formats(self) -> None:
+        sample = (
+            "Warning: Could not read the OAuth token from the OS keyring\n"
+            "krea2      L4         gpu-l4-normal\n"
+            "[?] gpu-g4-s-1234abcd | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+            "│ [?] │ L4 │ gpu-l4-s-xyz789 │\n"
+            "[?] gpu-g4-s-1234abcd | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+        )
+        self.assertEqual(
+            mod.extract_orphan_endpoints(sample),
+            ["gpu-g4-s-1234abcd", "gpu-l4-s-xyz789"],
+        )
+        self.assertEqual(mod.extract_orphan_endpoints("[colab] No active sessions found on server.\n"), [])
+
+    def test_ensure_session_stops_new_orphan_when_503_adoption_fails(self) -> None:
+        stopped_targets = []
+
+        def fake_run_colab(args, **kwargs):
+            if args[0] == "new":
+                raise RuntimeError("POST /tun/m/assign -> 503 Service Unavailable")
+            if args == ["sessions"]:
+                return _completed(
+                    "[?] gpu-web-keep1 | Hardware: T4 | Shape: Standard | Variant: GPU\n"
+                    "[?] gpu-a100-s-leak1 | Hardware: A100 | Shape: Standard | Variant: GPU\n"
+                )
+            if args[:2] == ["stop", "-s"]:
+                stopped_targets.append(args[2])
+                return _completed("Stopped.")
+            return _completed()
+
+        with patch.object(mod, "is_session_active", return_value=False), patch.object(
+            mod, "_list_server_endpoints", return_value=["gpu-web-keep1"]
+        ), patch.object(mod, "adopt_untracked_assignment", return_value=None), patch.object(
+            mod, "run_colab", side_effect=fake_run_colab
+        ), patch.object(mod.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                mod.ensure_session("krea2", gpu="A100", reconcile_delays=(0,))
+
+        self.assertEqual(stopped_targets, ["gpu-a100-s-leak1"])
+        self.assertIn("gpu-a100-s-leak1", str(ctx.exception))
+
+    def test_cmd_stop_all_terminates_remaining_orphan_endpoints(self) -> None:
+        usage_outputs = [
+            _completed("Compute units balance: 150.00\nUsage rate: 12.35/hr\nActive assignments: 1\n"),
+            _completed("Compute units balance: 150.00\nUsage rate: 0.00/hr\nActive assignments: 0\n"),
+        ]
+        stopped_targets = []
+
+        def fake_run_colab(args, **kwargs):
+            if args == ["stop", "--all"]:
+                return _completed("No tracked sessions to stop.")
+            if args == ["usage"]:
+                return usage_outputs.pop(0)
+            if args == ["sessions"]:
+                return _completed("[?] gpu-a100-s-leak99 | Hardware: A100 | Shape: Standard | Variant: GPU\n")
+            if args[:2] == ["stop", "-s"]:
+                stopped_targets.append(args[2])
+                return _completed("Stopped.")
+            return _completed()
+
+        with patch.object(mod, "run_colab", side_effect=fake_run_colab):
+            res = mod.cmd_stop(stop_all=True)
+
+        self.assertEqual(stopped_targets, ["gpu-a100-s-leak99"])
+        self.assertEqual(res["stopped_orphans"], ["gpu-a100-s-leak99"])
+        self.assertEqual(res["remaining_active_assignments"], 0)
+        self.assertEqual(res["status"], "stopped")
+
     def test_upload_file_skips_when_remote_sha_matches(self) -> None:
         with tempfile.NamedTemporaryFile(delete=False) as tf:
             tf.write(b"hello-lora-weights")
