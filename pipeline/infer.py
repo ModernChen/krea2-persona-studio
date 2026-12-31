@@ -17,6 +17,8 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 8,
         "default_guidance": 0.0,
         "vram_full_gb": 38.0,
+        "vram_offload_gb": 30.0,
+        "vram_fp8_offload_gb": 18.0,
         "gated": True,
     },
     "raw": {
@@ -25,6 +27,8 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 28,
         "default_guidance": 4.0,
         "vram_full_gb": 38.0,
+        "vram_offload_gb": 30.0,
+        "vram_fp8_offload_gb": 18.0,
         "gated": True,
     },
     "z-image-turbo": {
@@ -33,6 +37,10 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 9,  # 9 steps == 8 DiT forwards per official model card
         "default_guidance": 0.0,
         "vram_full_gb": 18.0,
+        "vram_offload_gb": 18.0,
+        "vram_fp8_offload_gb": 12.0,  # Fallback when bitsandbytes is absent (High-RAM T4)
+        "vram_nf4_full_gb": 12.0,  # Verified on Standard T4 (12.7GB RAM / 14.6GB VRAM): 5.59GB alloc, 10.74GB peak
+        "bnb_nf4_components": ("transformer", "text_encoder"),
         "gated": False,
     },
     "qwen-image-turbo": {
@@ -41,6 +49,8 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 8,
         "default_guidance": None,  # Uses checkpoint's built-in schedule
         "vram_full_gb": 38.0,
+        "vram_offload_gb": 30.0,
+        "vram_fp8_offload_gb": 18.0,
         "gated": False,
     },
     "flux2-klein": {
@@ -50,6 +60,7 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_guidance": 1.0,
         "vram_full_gb": 18.0,
         "vram_offload_gb": 12.0,
+        "vram_fp8_offload_gb": 8.0,
         "gated": False,
     },
 }
@@ -83,7 +94,8 @@ def resolve_model_preset(model: str) -> Dict[str, Any]:
             "default_steps": 4 if is_klein else (8 if is_turbo else 28),
             "default_guidance": 1.0 if is_klein else (0.0 if is_turbo else 4.0),
             "vram_full_gb": 38.0,
-            "vram_offload_gb": 12.0 if is_klein else 18.0,
+            "vram_offload_gb": 12.0 if is_klein else 30.0,
+            "vram_fp8_offload_gb": 8.0 if is_klein else 18.0,
             "gated": False,
         }
     supported = ", ".join(MODEL_PRESETS.keys())
@@ -108,7 +120,8 @@ def optimize_krea2_memory(
     vram_gb: float,
     dtype: Any,
     vram_full_gb: float = 38.0,
-    vram_offload_gb: float = 18.0,
+    vram_offload_gb: float = 30.0,
+    vram_fp8_offload_gb: float = 18.0,
 ) -> str:
     """Configure Diffusers VRAM strategy for A100 (>=38GB), L4 (22-24GB), and <=16GB GPUs."""
     import torch
@@ -121,8 +134,23 @@ def optimize_krea2_memory(
         pipe.to("cuda")
         return "full_gpu_bf16"
 
-    # L4 (22GB) / 24GB GPUs for 12B+ models: FP8 layerwise weight casting cuts transformer VRAM ~50%.
-    if vram_gb >= 18.0 and hasattr(pipe, "transformer") and hasattr(pipe.transformer, "enable_layerwise_casting"):
+    # Use unquantized model_cpu_offload when the largest single component fits in VRAM (e.g. 4B FLUX.2-klein on 14.6GB T4)
+    if vram_gb >= vram_offload_gb and hasattr(pipe, "enable_model_cpu_offload"):
+        try:
+            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            pipe.enable_model_cpu_offload()
+            return "model_cpu_offload"
+        except Exception as exc:
+            print(f"⚠️ model_cpu_offload 不可用（{exc}），嘗試 FP8 layerwise casting...", flush=True)
+
+    # FP8 layerwise weight casting cuts transformer VRAM ~50% while keeping BF16 compute:
+    # enables 12.9B Krea 2 on L4 (22GB) and 6B Z-Image-Turbo on T4 (14.6GB) without block-level CPU thrashing.
+    if (
+        vram_gb >= vram_fp8_offload_gb
+        and hasattr(pipe, "transformer")
+        and hasattr(pipe.transformer, "enable_layerwise_casting")
+    ):
         try:
             pipe.transformer.enable_layerwise_casting(
                 storage_dtype=torch.float8_e4m3fn,
@@ -133,17 +161,7 @@ def optimize_krea2_memory(
             pipe.enable_model_cpu_offload()
             return "fp8_layerwise_casting+model_offload"
         except Exception as exc:
-            print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 model_cpu_offload...", flush=True)
-
-    # Use model_cpu_offload when the largest component fits in VRAM (e.g. 4B FLUX.2-klein on 14.6GB T4)
-    if vram_gb >= vram_offload_gb and hasattr(pipe, "enable_model_cpu_offload"):
-        try:
-            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-                pipe.vae.enable_tiling()
-            pipe.enable_model_cpu_offload()
-            return "model_cpu_offload"
-        except Exception as exc:
-            print(f"⚠️ model_cpu_offload 不可用（{exc}），改用 group offload...", flush=True)
+            print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 group offload...", flush=True)
 
     # Note: do NOT combine vae.enable_tiling() + use_stream=True with group offload (causes CPU/CUDA device mismatch in tiled_decode)
     if hasattr(pipe, "enable_group_offload"):
@@ -164,17 +182,44 @@ def optimize_krea2_memory(
     return "sequential_cpu_offload"
 
 
-def _load_diffusers_pipeline(repo_id: str, pipeline_class_name: str, dtype: Any) -> Any:
+def _build_bnb_nf4_quant_config(components: Tuple[str, ...], compute_dtype: Any) -> Any:
+    """Build a Diffusers PipelineQuantizationConfig using bitsandbytes 4-bit NF4 double quantization."""
+    from diffusers import BitsAndBytesConfig as DiffusersBnbConfig
+    from diffusers import PipelineQuantizationConfig
+    from transformers import BitsAndBytesConfig as TransformersBnbConfig
+
+    quant_mapping: Dict[str, Any] = {}
+    for comp in components:
+        cfg_cls = TransformersBnbConfig if "text_encoder" in comp else DiffusersBnbConfig
+        quant_mapping[comp] = cfg_cls(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=compute_dtype,
+            bnb_4bit_use_double_quant=True,
+        )
+    return PipelineQuantizationConfig(quant_mapping=quant_mapping)
+
+
+def _load_diffusers_pipeline(
+    repo_id: str,
+    pipeline_class_name: str,
+    dtype: Any,
+    *,
+    quantization_config: Any = None,
+) -> Any:
     """Resolve and load the requested Diffusers pipeline class, falling back to AutoPipelineForText2Image."""
     import diffusers
 
     pipe_cls = getattr(diffusers, pipeline_class_name, None)
     if pipe_cls is None:
         pipe_cls = diffusers.AutoPipelineForText2Image
+    extra: Dict[str, Any] = {}
+    if quantization_config is not None:
+        extra["quantization_config"] = quantization_config
     try:
-        return pipe_cls.from_pretrained(repo_id, torch_dtype=dtype)
+        return pipe_cls.from_pretrained(repo_id, dtype=dtype, **extra)
     except TypeError:
-        return pipe_cls.from_pretrained(repo_id, dtype=dtype)
+        return pipe_cls.from_pretrained(repo_id, torch_dtype=dtype, **extra)
 
 
 class Krea2Generator:
@@ -189,7 +234,10 @@ class Krea2Generator:
         self.default_steps: int = preset["default_steps"]
         self.default_guidance: Optional[float] = preset.get("default_guidance")
         self.vram_full_gb: float = float(preset.get("vram_full_gb") or 38.0)
-        self.vram_offload_gb: float = float(preset.get("vram_offload_gb") or 18.0)
+        self.vram_offload_gb: float = float(preset.get("vram_offload_gb") or 30.0)
+        self.vram_fp8_offload_gb: float = float(preset.get("vram_fp8_offload_gb") or 18.0)
+        self.vram_nf4_full_gb: float = float(preset.get("vram_nf4_full_gb") or 12.0)
+        self.bnb_nf4_components: Tuple[str, ...] = tuple(preset.get("bnb_nf4_components") or ())
 
         gpu_name, vram_gb, is_high_vram = detect_gpu()
         self.is_high_vram = is_high_vram
@@ -198,15 +246,48 @@ class Krea2Generator:
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
 
         print(f"⬇️ 載入 {self.repo_id}（{self.pipeline_class} | GPU: {gpu_name}, {vram_gb:.1f} GB, dtype={dtype}）...")
-        self.pipe = _load_diffusers_pipeline(self.repo_id, self.pipeline_class, dtype)
-        self.memory_mode = optimize_krea2_memory(
-            self.pipe,
-            vram_gb=vram_gb,
-            dtype=dtype,
-            vram_full_gb=self.vram_full_gb,
-            vram_offload_gb=self.vram_offload_gb,
+        self.pipe = None
+        self.memory_mode = ""
+
+        # On <=16GB GPUs (e.g. Standard Tesla T4 12.7GB RAM / 14.6GB VRAM), load eligible 6B models
+        # with on-the-fly 4-bit NF4 quantization so both transformer + text_encoder fit in VRAM (~5.6GB)
+        # without requiring High-RAM or CPU offloading.
+        if (
+            self.bnb_nf4_components
+            and vram_gb < self.vram_offload_gb
+            and vram_gb >= self.vram_nf4_full_gb
+        ):
+            try:
+                os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+                qcfg = _build_bnb_nf4_quant_config(self.bnb_nf4_components, dtype)
+                self.pipe = _load_diffusers_pipeline(
+                    self.repo_id,
+                    self.pipeline_class,
+                    dtype,
+                    quantization_config=qcfg,
+                )
+                if hasattr(self.pipe, "vae"):
+                    self.pipe.vae.to("cuda")
+                    if hasattr(self.pipe.vae, "enable_tiling"):
+                        self.pipe.vae.enable_tiling()
+                self.memory_mode = "bnb_nf4_4bit_full_gpu"
+            except Exception as exc:
+                print(f"⚠️ 4-bit NF4 量化載入不可用（{exc}），改用標準載入流程...", flush=True)
+                self.pipe = None
+
+        if self.pipe is None:
+            self.pipe = _load_diffusers_pipeline(self.repo_id, self.pipeline_class, dtype)
+            self.memory_mode = optimize_krea2_memory(
+                self.pipe,
+                vram_gb=vram_gb,
+                dtype=dtype,
+                vram_full_gb=self.vram_full_gb,
+                vram_offload_gb=self.vram_offload_gb,
+                vram_fp8_offload_gb=self.vram_fp8_offload_gb,
+            )
+        self.gen_device = (
+            "cuda" if self.memory_mode in ("full_gpu_bf16", "bnb_nf4_4bit_full_gpu") else "cpu"
         )
-        self.gen_device = "cuda" if self.memory_mode == "full_gpu_bf16" else "cpu"
 
         self._loaded_lora_path: Optional[str] = None
         self._loaded_lora_weight: float = 0.0

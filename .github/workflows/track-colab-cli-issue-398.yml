@@ -1,0 +1,87 @@
+name: Track google-colab-cli Issue #398
+
+on:
+  schedule:
+    # Twice a week: Monday & Thursday at 10:00 AM Asia/Taipei (02:00 UTC)
+    - cron: '0 2 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check googlecolab/google-colab-cli Issue #398, PRs #399/#260, and latest tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_TAG: v0.8.1
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          def gh_json(*args):
+              out = subprocess.check_output(["gh", *args], text=True)
+              return json.loads(out)
+
+          baseline_tag = os.environ.get("BASELINE_TAG", "v0.8.1")
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          issue = gh_json("api", "repos/googlecolab/google-colab-cli/issues/398")
+          pr399 = gh_json("api", "repos/googlecolab/google-colab-cli/pulls/399")
+          pr260 = gh_json("api", "repos/googlecolab/google-colab-cli/pulls/260")
+          tags = gh_json("api", "repos/googlecolab/google-colab-cli/tags")
+          latest_tag = tags[0]["name"] if tags else "unknown"
+
+          issue_state = issue.get("state", "unknown")
+          issue_updated = issue.get("updated_at", "")
+          pr399_state = "merged" if pr399.get("merged") else pr399.get("state", "unknown")
+          pr260_state = "merged" if pr260.get("merged") else pr260.get("state", "unknown")
+
+          print(f"Issue #398: {issue_state} (updated {issue_updated})")
+          print(f"PR #399:    {pr399_state}")
+          print(f"PR #260:    {pr260_state}")
+          print(f"Latest tag: {latest_tag} (baseline: {baseline_tag})")
+
+          changed = (
+              issue_state != "open"
+              or pr399_state == "merged"
+              or pr260_state == "merged"
+              or (latest_tag not in (baseline_tag, "unknown"))
+          )
+          if not changed:
+              print("No upstream resolution or new release yet; skipping notification.")
+              sys.exit(0)
+
+          title = f"[Upstream Tracker] google-colab-cli Issue #398 / Release Update ({latest_tag})"
+          body = "\n".join([
+              "`googlecolab/google-colab-cli` 有新進展，零瀏覽器 L4/A100 分配問題可能已經修復！",
+              "",
+              "| 追蹤項目 | 目前狀態 | 連結 |",
+              "| :--- | :--- | :--- |",
+              f"| **Issue #398** (L4/A100 30s 503) | `{issue_state}` (updated `{issue_updated}`) | https://github.com/googlecolab/google-colab-cli/issues/398 |",
+              f"| **PR #399** (503/412 reconcile) | `{pr399_state}` | https://github.com/googlecolab/google-colab-cli/pull/399 |",
+              f"| **PR #260** (Public API assign) | `{pr260_state}` | https://github.com/googlecolab/google-colab-cli/pull/260 |",
+              f"| **Latest Tag** (baseline `{baseline_tag}`) | `{latest_tag}` | https://github.com/googlecolab/google-colab-cli/tags |",
+              "",
+              "### 建議後續操作",
+              "1. 升級 CLI：`uv tool upgrade google-colab-cli`",
+              "2. 測試零瀏覽器 L4：`python3 -m pipeline.colab_cli_client up --gpu L4`",
+              "3. 確認修復後即可關閉此 Issue 並停用 `.github/workflows/track-colab-cli-issue-398.yml`。",
+          ])
+
+          existing = gh_json(
+              "issue", "list",
+              "--repo", repo,
+              "--state", "open",
+              "--search", "google-colab-cli Issue #398 in:title",
+              "--json", "number",
+          )
+          if existing:
+              num = str(existing[0]["number"])
+              subprocess.check_call(["gh", "issue", "comment", num, "--repo", repo, "--body", body])
+          else:
+              subprocess.check_call(["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body])
+          PY

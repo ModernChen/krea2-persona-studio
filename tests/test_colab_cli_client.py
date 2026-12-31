@@ -407,6 +407,161 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
                     self.assertEqual(res["status"], "stopped")
                     mock_stop.assert_called_once_with(session="krea2")
 
+    def test_optimize_krea2_memory_vram_tiers(self) -> None:
+        import sys
+        import types
+        from pipeline import infer
+
+        fake_torch = types.SimpleNamespace(
+            float8_e4m3fn="fp8",
+            bfloat16="bf16",
+            device=lambda x: f"device:{x}",
+        )
+
+        def make_pipe():
+            calls: list[str] = []
+
+            class FakeVAE:
+                def enable_tiling(self):
+                    calls.append("vae.tiling")
+
+            class FakeTransformer:
+                def enable_layerwise_casting(self, storage_dtype, compute_dtype):
+                    calls.append(f"transformer.fp8:{storage_dtype}->{compute_dtype}")
+
+            class FakePipe:
+                vae = FakeVAE()
+                transformer = FakeTransformer()
+
+                def to(self, dev):
+                    calls.append(f"to:{dev}")
+
+                def enable_model_cpu_offload(self):
+                    calls.append("model_cpu_offload")
+
+                def enable_group_offload(self, **kwargs):
+                    calls.append(f"group_offload:stream={kwargs.get('use_stream')}")
+
+                def enable_sequential_cpu_offload(self):
+                    calls.append("sequential_cpu_offload")
+
+            return FakePipe(), calls
+
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            # Z-Image-Turbo on T4 (14.6GB) -> FP8 layerwise casting + model_cpu_offload
+            zit = infer.resolve_model_preset("z-image-turbo")
+            pipe, calls = make_pipe()
+            mode = infer.optimize_krea2_memory(
+                pipe,
+                vram_gb=14.6,
+                dtype="bf16",
+                vram_full_gb=zit["vram_full_gb"],
+                vram_offload_gb=zit["vram_offload_gb"],
+                vram_fp8_offload_gb=zit["vram_fp8_offload_gb"],
+            )
+            self.assertEqual(mode, "fp8_layerwise_casting+model_offload")
+            self.assertIn("transformer.fp8:fp8->bf16", calls)
+            self.assertIn("model_cpu_offload", calls)
+
+            # Z-Image-Turbo on L4 (22.0GB) -> full_gpu_bf16
+            pipe, calls = make_pipe()
+            mode = infer.optimize_krea2_memory(
+                pipe,
+                vram_gb=22.0,
+                dtype="bf16",
+                vram_full_gb=zit["vram_full_gb"],
+                vram_offload_gb=zit["vram_offload_gb"],
+                vram_fp8_offload_gb=zit["vram_fp8_offload_gb"],
+            )
+            self.assertEqual(mode, "full_gpu_bf16")
+
+            # FLUX.2-klein on T4 (14.6GB) -> unquantized model_cpu_offload
+            klein = infer.resolve_model_preset("flux2-klein")
+            pipe, calls = make_pipe()
+            mode = infer.optimize_krea2_memory(
+                pipe,
+                vram_gb=14.6,
+                dtype="bf16",
+                vram_full_gb=klein["vram_full_gb"],
+                vram_offload_gb=klein["vram_offload_gb"],
+                vram_fp8_offload_gb=klein["vram_fp8_offload_gb"],
+            )
+            self.assertEqual(mode, "model_cpu_offload")
+
+            # Krea-2-Turbo on L4 (22.0GB) -> FP8 layerwise casting + model_cpu_offload
+            krea = infer.resolve_model_preset("turbo")
+            pipe, calls = make_pipe()
+            mode = infer.optimize_krea2_memory(
+                pipe,
+                vram_gb=22.0,
+                dtype="bf16",
+                vram_full_gb=krea["vram_full_gb"],
+                vram_offload_gb=krea["vram_offload_gb"],
+                vram_fp8_offload_gb=krea["vram_fp8_offload_gb"],
+            )
+            self.assertEqual(mode, "fp8_layerwise_casting+model_offload")
+
+            # Krea-2-Turbo on T4 (14.6GB) -> block_group_offload (no vae.tiling, use_stream=False)
+            pipe, calls = make_pipe()
+            mode = infer.optimize_krea2_memory(
+                pipe,
+                vram_gb=14.6,
+                dtype="bf16",
+                vram_full_gb=krea["vram_full_gb"],
+                vram_offload_gb=krea["vram_offload_gb"],
+                vram_fp8_offload_gb=krea["vram_fp8_offload_gb"],
+            )
+            self.assertEqual(mode, "block_group_offload")
+            self.assertNotIn("vae.tiling", calls)
+            self.assertIn("group_offload:stream=False", calls)
+
+    def test_zimage_t4_nf4_auto_selection_and_fallback(self) -> None:
+        import sys
+        import types
+        from pipeline import infer
+
+        fake_torch = types.SimpleNamespace(
+            bfloat16="bf16",
+            float32="fp32",
+            float8_e4m3fn="fp8",
+            cuda=types.SimpleNamespace(is_bf16_supported=lambda: True),
+            device=lambda x: f"device:{x}",
+        )
+
+        class FakeVAE:
+            def __init__(self) -> None:
+                self.actions: list[str] = []
+
+            def to(self, dev):
+                self.actions.append(f"to:{dev}")
+
+            def enable_tiling(self):
+                self.actions.append("tiling")
+
+        class FakePipe:
+            def __init__(self) -> None:
+                self.vae = FakeVAE()
+
+        fake_pipe = FakePipe()
+        with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
+            infer, "detect_gpu", return_value=("Tesla T4", 14.6, False)
+        ), patch.object(
+            infer, "_build_bnb_nf4_quant_config", return_value="FAKE_NF4_CFG"
+        ) as mock_qcfg, patch.object(
+            infer, "_load_diffusers_pipeline", return_value=fake_pipe
+        ) as mock_load:
+            gen = infer.Krea2Generator(model="z-image-turbo")
+            self.assertEqual(gen.memory_mode, "bnb_nf4_4bit_full_gpu")
+            self.assertEqual(gen.gen_device, "cuda")
+            mock_qcfg.assert_called_once_with(("transformer", "text_encoder"), "bf16")
+            mock_load.assert_called_once_with(
+                "Tongyi-MAI/Z-Image-Turbo",
+                "ZImagePipeline",
+                "bf16",
+                quantization_config="FAKE_NF4_CFG",
+            )
+            self.assertEqual(fake_pipe.vae.actions, ["to:cuda", "tiling"])
+
 
 if __name__ == "__main__":
     unittest.main()

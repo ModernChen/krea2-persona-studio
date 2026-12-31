@@ -544,8 +544,14 @@ def resolve_hf_token(explicit: str = "", *, storage: Optional[DriveStorage] = No
 # ---------------------------------------------------------------------------
 
 
-def colab_exec_python(session: str, code: str, *, timeout: int = 300) -> str:
-    """Execute Python code on the Colab kernel using a temp `.py` file with an idle `--timeout`."""
+def colab_exec_python(
+    session: str,
+    code: str,
+    *,
+    timeout: int = 300,
+    wall_timeout: Optional[int] = None,
+) -> str:
+    """Execute Python code on the Colab kernel using a temp `.py` file with idle and optional wall timeouts."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", encoding="utf-8", delete=False) as tf:
         tf.write(code)
         script_path = tf.name
@@ -554,6 +560,7 @@ def colab_exec_python(session: str, code: str, *, timeout: int = 300) -> str:
         proc = run_colab(
             ["exec", "-s", session, "--timeout", str(effective_timeout), "-f", script_path],
             check=True,
+            timeout=wall_timeout,
         )
         return proc.stdout
     finally:
@@ -934,8 +941,13 @@ def sync_hf_token_to_colab(
         tmp_path = tf.name
     try:
         os.chmod(tmp_path, 0o600)
-        run_colab(["upload", "-s", session, tmp_path, "/content/.hf_token"], check=True)
-        colab_exec_python(session, "import os; os.chmod('/content/.hf_token', 0o600)")
+        run_colab(["upload", "-s", session, tmp_path, "/content/.hf_token"], check=True, timeout=60)
+        colab_exec_python(
+            session,
+            "import os; os.chmod('/content/.hf_token', 0o600)",
+            timeout=30,
+            wall_timeout=45,
+        )
         return True
     finally:
         if os.path.exists(tmp_path):
@@ -957,16 +969,19 @@ def bootstrap_colab_env(
     code = f"""
 import importlib.util, json, os, subprocess, sys
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 hf_authenticated = False
 if os.path.isfile("/content/.hf_token"):
+    os.chmod("/content/.hf_token", 0o600)
     tok = open("/content/.hf_token", "r", encoding="utf-8").read().strip()
     if tok:
         os.environ["HF_TOKEN"] = tok
         os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
         hf_authenticated = True
+if not hf_authenticated:
+    os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 
 repo_dir = "/content/krea2-persona-studio"
 repo_url = {repo_url!r}
@@ -985,7 +1000,7 @@ if {bool(install_infer_deps)!r}:
     def _has(name):
         return importlib.util.find_spec(name) is not None
 
-    need = not (_has("diffusers") and _has("peft") and _has("hf_transfer") and _has("accelerate") and _has("safetensors") and _has("sentencepiece"))
+    need = not (_has("diffusers") and _has("peft") and _has("bitsandbytes") and _has("accelerate") and _has("safetensors") and _has("sentencepiece"))
     if not need:
         try:
             from diffusers import Krea2Pipeline, ZImagePipeline  # noqa: F401
@@ -996,7 +1011,7 @@ if {bool(install_infer_deps)!r}:
         pkgs = [
             "git+https://github.com/huggingface/diffusers.git",
             "transformers", "accelerate", "safetensors", "peft",
-            "huggingface_hub", "hf_transfer", "pillow", "pyyaml",
+            "bitsandbytes", "huggingface_hub", "pillow", "pyyaml",
             "sentencepiece", "protobuf",
         ]
         try:
