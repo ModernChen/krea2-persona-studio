@@ -1,4 +1,4 @@
-"""Unit tests for pipeline.colab_cli_client (mocking colab CLI and gdrive CLI)."""
+"""Unit tests for pipeline.colab_cli_client and pipeline.drive_storage."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from pipeline import colab_cli_client as mod
+from pipeline import drive_storage as ds
 
 
 def _completed(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
@@ -67,7 +68,67 @@ class TestColabCliClientParsers(unittest.TestCase):
         self.assertEqual(parsed[0]["name"], "krea2")
 
 
+class TestDriveStorageDualBackend(unittest.TestCase):
+    def test_auto_detection_prefers_gdrive_then_rclone_then_none(self) -> None:
+        with patch.object(ds.shutil, "which", side_effect=lambda name: "/usr/bin/rclone" if name == "rclone" else None), patch.object(
+            ds, "_rclone_remote_exists", return_value=True
+        ):
+            storage = ds.get_drive_storage("auto", rclone_remote="gdrive")
+            self.assertIsInstance(storage, ds.RcloneBackend)
+            self.assertEqual(storage.backend_name, "rclone")
+
+        with patch.object(ds.shutil, "which", return_value=None):
+            storage = ds.get_drive_storage("auto")
+            self.assertIsInstance(storage, ds.NoopDriveBackend)
+            self.assertEqual(storage.backend_name, "none")
+
+    def test_rclone_backend_lists_loras_and_uploads(self) -> None:
+        backend = ds.RcloneBackend(remote="gdrive", root_folder="Krea2_AutoPipeline", rclone_bin="/usr/bin/rclone")
+        calls = []
+
+        def fake_run(args, check=True):
+            calls.append(args)
+            if args == ["lsjson", "gdrive:Krea2_AutoPipeline/outputs"]:
+                return _completed(json.dumps([{"Name": "anna_v1", "IsDir": True}]))
+            if args == ["cat", "gdrive:Krea2_AutoPipeline/outputs/anna_v1/config.json"]:
+                return _completed(json.dumps({"trigger_word": "annk2", "gender_or_subject": "woman"}))
+            if args == ["lsjson", "gdrive:Krea2_AutoPipeline/outputs/anna_v1/BEST_LORA"]:
+                return _completed(
+                    json.dumps([{"Name": "anna_v1_BEST.safetensors", "IsDir": False, "Size": 204800000, "ID": "id1"}])
+                )
+            if args == ["lsjson", "gdrive:Krea2_AutoPipeline/loras"]:
+                return _completed("[]")
+            if args == ["cat", "gdrive:Krea2_AutoPipeline/.hf_token"]:
+                return _completed("hf_test_from_rclone\n")
+            return _completed()
+
+        with patch.object(backend, "_run", side_effect=fake_run):
+            loras = backend.list_loras()
+            self.assertEqual(len(loras), 1)
+            self.assertEqual(loras[0]["project"], "anna_v1")
+            self.assertEqual(loras[0]["trigger_word"], "annk2")
+            self.assertEqual(loras[0]["rclone_path"], "gdrive:Krea2_AutoPipeline/outputs/anna_v1/BEST_LORA/anna_v1_BEST.safetensors")
+
+            self.assertEqual(backend.fetch_hf_token(), "hf_test_from_rclone")
+            dest = backend.upload_generated_file("/tmp/out_01.png")
+            self.assertEqual(dest, "gdrive:Krea2_AutoPipeline/generated")
+            self.assertIn(["copyto", "/tmp/out_01.png", "gdrive:Krea2_AutoPipeline/generated/out_01.png"], calls)
+
+
 class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
+    def test_ensure_colab_token_from_env_writes_mode_600(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = os.path.join(td, "token.json")
+            with patch.object(mod, "LEGACY_TOKEN_PATH", tok_path), patch.dict(
+                os.environ, {"COLAB_OAUTH_TOKEN_JSON": json.dumps({"refresh_token": "rt_dummy"})}
+            ):
+                created = mod.ensure_colab_token_from_env()
+                self.assertTrue(created)
+                self.assertTrue(os.path.isfile(tok_path))
+                self.assertEqual(os.stat(tok_path).st_mode & 0o777, 0o600)
+                # Second call does not overwrite existing token
+                self.assertFalse(mod.ensure_colab_token_from_env())
+
     def test_ensure_session_reuses_active_session(self) -> None:
         with patch.object(mod, "is_session_active", return_value=True), patch.object(
             mod, "run_colab"
@@ -155,7 +216,7 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
                 self.assertNotIn(secret_token, code)
 
     def test_cmd_generate_auto_stop_runs_even_on_failure(self) -> None:
-        with patch.object(
+        with patch.object(mod, "get_drive_storage", return_value=ds.NoopDriveBackend()), patch.object(
             mod, "ensure_session", return_value={"session": "krea2", "created": True, "gpu": "L4"}
         ), patch.object(
             mod,
@@ -172,7 +233,7 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
                 mod.cmd_generate(prompt="portrait test", auto_stop=True)
             mock_stop.assert_called_once_with(session="krea2")
 
-    def test_cmd_generate_success_uploads_to_drive(self) -> None:
+    def test_cmd_generate_saves_local_for_discord_and_backs_up_via_rclone(self) -> None:
         fake_result = {
             "status": "done",
             "job_id": "job_test_1",
@@ -192,87 +253,76 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
                 }
             ],
         }
-        uploaded = []
+
+        class FakeRcloneStorage(ds.DriveStorage):
+            backend_name = "rclone"
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.uploaded: list[str] = []
+
+            def upload_generated_file(self, local_path: str) -> str:
+                self.uploaded.append(os.path.basename(local_path))
+                return "gdrive:Krea2_AutoPipeline/generated"
+
+        fake_storage = FakeRcloneStorage()
 
         def fake_download(session, remote_path, local_path):
             with open(local_path, "wb") as f:
                 f.write(b"fake-png-bytes")
             return {"local_path": local_path, "size": 14, "chunked": False}
 
-        def fake_gdrive(args, **kwargs):
-            uploaded.append(args)
-            return "{}"
-
-        with patch.object(
-            mod, "ensure_session", return_value={"session": "krea2", "created": False, "gpu": "L4"}
-        ), patch.object(
-            mod,
-            "bootstrap_colab_env",
-            return_value={"ready": True, "gpu_name": "NVIDIA L4", "vram_gb": 22.5},
-        ), patch.object(
-            mod, "prepare_lora_on_colab", return_value=("", {})
-        ), patch.object(
-            mod, "colab_exec_python", return_value=f"{mod._RESULT_PREFIX}{json.dumps(fake_result)}\n"
-        ), patch.object(
-            mod, "download_file_from_colab", side_effect=fake_download
-        ), patch.object(
-            mod,
-            "resolve_drive_root",
-            return_value={
-                "root_id": "root1",
-                "generated_id": "gen1",
-                "outputs_id": "out1",
-                "input_photos_id": "inp1",
-                "generated_folder_url": "https://drive.google.com/drive/folders/gen1",
-            },
-        ), patch.object(
-            mod, "_run_gdrive", side_effect=fake_gdrive
-        ), patch.object(
-            mod, "cmd_stop"
-        ) as mock_stop:
-            res = mod.cmd_generate(prompt="editorial portrait", num_images=1, auto_stop=False)
-            self.assertEqual(res["status"], "done")
-            self.assertEqual(res["drive_uploaded"], ["krea2_01_seed42.png"])
-            self.assertEqual(res["generated_folder_url"], "https://drive.google.com/drive/folders/gen1")
-            self.assertEqual(len(uploaded), 2)  # PNG + JSON metadata
-            mock_stop.assert_not_called()
-
-    def test_list_drive_loras_discovers_best_lora_and_trigger(self) -> None:
-        def fake_gdrive(args, **kwargs):
-            if args[:3] == ["readonly", "ls", "outputs_id"]:
-                return json.dumps(
-                    [{"id": "proj1", "name": "anna_v1", "mimeType": "application/vnd.google-apps.folder"}]
+        with tempfile.TemporaryDirectory() as local_out_dir:
+            with patch.object(mod, "get_drive_storage", return_value=fake_storage), patch.object(
+                mod, "ensure_session", return_value={"session": "krea2", "created": False, "gpu": "L4"}
+            ), patch.object(
+                mod,
+                "bootstrap_colab_env",
+                return_value={"ready": True, "gpu_name": "NVIDIA L4", "vram_gb": 22.5},
+            ), patch.object(
+                mod, "prepare_lora_on_colab", return_value=("", {})
+            ), patch.object(
+                mod, "colab_exec_python", return_value=f"{mod._RESULT_PREFIX}{json.dumps(fake_result)}\n"
+            ), patch.object(
+                mod, "download_file_from_colab", side_effect=fake_download
+            ), patch.object(
+                mod, "arm_idle_watchdog", return_value={"armed": True, "idle_stop_minutes": 10}
+            ) as mock_wd, patch.object(
+                mod, "cmd_stop"
+            ) as mock_stop:
+                res = mod.cmd_generate(
+                    prompt="editorial portrait",
+                    num_images=1,
+                    save_local_dir=local_out_dir,
+                    idle_stop_minutes=10,
+                    auto_stop=False,
                 )
-            if args[:3] == ["readonly", "ls", "best_id"]:
-                return json.dumps(
-                    [{"id": "lora1", "name": "anna_v1_BEST.safetensors", "size": "204800000"}]
-                )
-            if args[:2] == ["readonly", "download"] and args[2] == "cfg1":
-                out_path = args[4]
-                with open(out_path, "w", encoding="utf-8") as f:
-                    json.dump({"trigger_word": "annk2", "gender_or_subject": "woman"}, f)
-                return ""
-            return "[]"
+                self.assertEqual(res["status"], "done")
+                self.assertEqual(res["drive_backend"], "rclone")
+                self.assertEqual(res["drive_uploaded"], ["krea2_01_seed42.png"])
+                self.assertEqual(fake_storage.uploaded, ["krea2_01_seed42.png", "krea2_01_seed42.json"])
+                self.assertEqual(len(res["local_files"]), 1)
+                self.assertTrue(os.path.isfile(res["local_files"][0]))
+                mock_wd.assert_called_once_with("krea2", 10)
+                mock_stop.assert_not_called()
 
-        def fake_find_child(parent_id, name, folders_only=False):
-            if parent_id == "proj1" and name == "config.json":
-                return {"id": "cfg1", "name": "config.json"}
-            if parent_id == "proj1" and name == "BEST_LORA":
-                return {"id": "best_id", "name": "BEST_LORA"}
-            return None
+    def test_idle_watchdog_stops_only_when_not_superseded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(mod, "WATCHDOG_STATE_DIR", td), patch.object(mod.time, "sleep", return_value=None):
+                act_path = mod._activity_path("krea2")
+                # Case 1: newer activity supersedes older watchdog
+                with open(act_path, "w", encoding="utf-8") as f:
+                    json.dump({"session": "krea2", "updated_at": 2000.0, "idle_minutes": 10}, f)
+                with patch.object(mod, "cmd_stop") as mock_stop:
+                    res = mod._run_idle_watchdog("krea2", 10, expected_ts=1000.0)
+                    self.assertEqual(res["reason"], "superseded_by_newer_activity")
+                    mock_stop.assert_not_called()
 
-        with patch.object(
-            mod,
-            "resolve_drive_root",
-            return_value={"root_id": "root1", "outputs_id": "outputs_id"},
-        ), patch.object(mod, "_run_gdrive", side_effect=fake_gdrive), patch.object(
-            mod, "_find_child", side_effect=fake_find_child
-        ):
-            loras = mod.list_drive_loras()
-            self.assertEqual(len(loras), 1)
-            self.assertEqual(loras[0]["project"], "anna_v1")
-            self.assertEqual(loras[0]["trigger_word"], "annk2")
-            self.assertEqual(loras[0]["file_id"], "lora1")
+                # Case 2: no newer activity -> triggers cmd_stop
+                with patch.object(mod, "cmd_stop", return_value={"status": "stopped"}) as mock_stop:
+                    res = mod._run_idle_watchdog("krea2", 10, expected_ts=2000.0)
+                    self.assertEqual(res["status"], "stopped")
+                    mock_stop.assert_called_once_with(session="krea2")
 
 
 if __name__ == "__main__":
