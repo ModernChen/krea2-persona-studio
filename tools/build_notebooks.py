@@ -463,28 +463,34 @@ else:
 
 
 def build_krea2_h3_studio_cells(slash_fix_src: str) -> List[Dict[str, Any]]:
-    """Build cross-modal Krea 2 + MiniMax H3 + P-H3-Image Colab studio notebook with disk guard."""
+    """Build cross-modal Krea 2 + MiniMax H3 (ComfyUI / Tela + Plato Keys) Colab studio notebook."""
     return [
         _md(
-            """# Krea 2 × MiniMax H3 跨模態模組化工作室｜Google Colab（L4 / A100 / H100 全支援）
+            """# Krea 2 × MiniMax H3 跨模態模組化工作室｜Google Colab（L4 / G4 / A100 / H100 全支援）
 
-同一套 `comfy_modular` 編譯與監控引擎，支援 **Krea 2 人物定妝照 → MiniMax H3 會說話短片（含延伸影片）** 與選配 **P-H3-Image（共用 H3 UNET）**。
+同一套 `comfy_modular` 引擎，支援 **Krea 2 人物定妝照 → MiniMax H3 會說話短片**，並內建 **雙影片後端（`H3_BACKEND="auto"`）**：
 
-### GPU 自動分級最佳化（不限 L4，切到 A100 / H100 自動升級）
-- **L4 (24GB)**：預設 `prism_lite` ＋ `480p (0.4MP)` ＋ 跨模型 `/free` 省顯存
-- **A100 (40GB)**：預設 `toybox_selflift` ＋ `720p (0.9MP)` ＋ 8 步 SelfLift
-- **A100 (80GB) / H100 (80GB)**：自動啟用 ComfyUI `--highvram` 常駐免重載 ＋ 預設 `1080p (1.5MP)` ＋ 12 步精細採樣
+### GPU 自動分級與雙後端路由（零踩雷）
+- **L4 (24GB, `sm_89`)**：`auto` 自動啟用 **Tela C++20/CUDA 裸機引擎**（比 ComfyUI 快 1.4×–1.8×）＋ **INT4 ＋ Plato Keys (4B)** 省硬碟提速
+- **G4 (96GB, `sm_120` Blackwell)**：`auto` 自動啟用 **Tela ＋ 原生 NVFP4**（頂級加速）
+- **A100 (40GB/80GB, `sm_80`) / H100 (`sm_90`)**：Tela 不支援 `sm_80`/`sm_90`，`auto` 自動安全回退 **ComfyUI (`toybox_selflift`)**，80GB 卡自動啟用 `--highvram`
 - **防燒點數保護**：Cell ④ 內建 `AUTO_DISCONNECT_WHEN_DONE` 開關，高階卡跑完自動斷線釋放計費。
 
 ### 硬碟空間參考
-- 只裝 H3 `prism_lite`：約 **48 GB** ｜ Krea 2 ＋ H3 `prism_lite`：約 **66 GB**
-- 升級 `toybox_selflift`：**+13 GB** ｜ P-H3-Image：**+10 GB** ｜ 本地 9B 改寫：**+7 GB**（建議改用 Gemini API，0 GB）
+- **Tela (L4) + INT4 + Plato Key 4B**：H3 僅約 **26 GB**（較 32B 編碼器大幅瘦身，並與 ComfyUI 共用同一個 `models/` 目錄零重複）
+- **ComfyUI `prism_lite`**：約 **48 GB** ｜ Krea 2 ＋ ComfyUI `prism_lite`：約 **66 GB** ｜ 升級 `toybox_selflift`：**+13 GB**
 """
         ),
         _code(
-            "#@title ① GPU 分級偵測 ＋ 動態磁碟預算檢查 ＋ 安裝 ComfyUI（CUDA 13）\n"
+            "#@title ① GPU 分級偵測 ＋ 雙後端路由（Tela/ComfyUI）＋ 動態磁碟預算檢查\n"
             "REPO_BRANCH = 'main'  #@param {type:'string'}\n"
-            "#@markdown ### H3 加速方案（`auto` 會依 GPU 自動選：L4→`prism_lite`、A100/H100→`toybox_selflift`）\n"
+            "#@markdown ### 影片推論後端（`auto`：L4/G4 自動走 Tela 加速；A100/H100 自動回退 ComfyUI）\n"
+            "H3_BACKEND = 'auto'  #@param ['auto', 'tela', 'comfyui']\n"
+            "TELA_VERSION = '0.6.3'  #@param {type:'string'}\n"
+            "TELA_QUANT = 'auto'  #@param ['auto', 'int4', 'int8', 'nvfp4']\n"
+            "#@markdown ### Tela Plato Keys（用 4B/8B BF16 小編碼器取代 32B，省硬碟且編碼快 4×）\n"
+            "TELA_PLATO_KEY = '4b'  #@param ['off', '4b', '8b']\n"
+            "#@markdown ### ComfyUI H3 加速方案（僅 ComfyUI 後端使用；`auto` 依顯存選）\n"
             "H3_PROFILE = 'auto'  #@param ['auto', 'prism_lite', 'toybox_selflift']\n"
             "#@markdown ### 選配模組（會即時納入下方硬碟空間檢查）\n"
             "INSTALL_KREA2 = True  #@param {type:'boolean'}\n"
@@ -495,7 +501,7 @@ def build_krea2_h3_studio_cells(slash_fix_src: str) -> List[Dict[str, Any]]:
 from pathlib import Path
 
 if not torch.cuda.is_available():
-    raise RuntimeError('未偵測到 GPU：請切換至 L4、A100 或 H100 GPU 後重跑。')
+    raise RuntimeError('未偵測到 GPU：請切換至 L4、G4、A100 或 H100 GPU 後重跑。')
 
 gpu_name = torch.cuda.get_device_name(0)
 cap = torch.cuda.get_device_capability(0)
@@ -506,38 +512,75 @@ drv = subprocess.run(
 ).stdout.strip()
 free_gb = shutil.disk_usage('/content').free / (1024 ** 3)
 
+if cap < (8, 0):
+    raise RuntimeError(f'算力 {cap} 低於 8.0，跑不動 H3 int8/Tela 模型，請換 L4、G4、A100 或 H100。')
+if int(drv.split('.')[0]) < 580:
+    raise RuntimeError(f'驅動 {drv} 低於 580（H3 int8 ConvRot / Tela cu134 需要 CUDA 13），請換一台執行階段。')
+
+# 先同步 repo 以使用單一真源 resolve_h3_backend / resolve_tela_quant
+def git_sync(url: str, dest: Path, branch: str = '') -> None:
+    if not dest.exists():
+        cmd = ['git', 'clone', '--depth', '1']
+        if branch:
+            cmd += ['--branch', branch]
+        cmd += [url, str(dest)]
+        subprocess.run(cmd, check=True)
+    else:
+        subprocess.run(['git', '-C', str(dest), 'pull', '--ff-only'], check=False)
+
+COMFY = Path('/content/ComfyUI')
+STUDIO = Path('/content/krea2-persona-studio')
+git_sync('https://github.com/ModernChen/krea2-persona-studio.git', STUDIO, branch=REPO_BRANCH)
+if str(STUDIO) not in sys.path:
+    sys.path.insert(0, str(STUDIO))
+
+from comfy_modular import detect_gpu_tier, resolve_h3_backend, resolve_tela_quant
+
+BACKEND_INFO = resolve_h3_backend(cap, H3_BACKEND)
+RESOLVED_H3_BACKEND = BACKEND_INFO['backend']
+RESOLVED_TELA_QUANT = resolve_tela_quant(cap, TELA_QUANT) if RESOLVED_H3_BACKEND == 'tela' else 'int8'
+RESOLVED_PLATO_KEY = TELA_PLATO_KEY if RESOLVED_H3_BACKEND == 'tela' else 'off'
+
 if H3_PROFILE == 'auto':
     RESOLVED_H3_PROFILE = 'toybox_selflift' if GPU_VRAM_GB >= 36.0 else 'prism_lite'
 else:
     RESOLVED_H3_PROFILE = H3_PROFILE
 
-# 動態計算實際磁碟需求 + 18 GiB 安全緩衝
-required_gb = 12 + 37  # ComfyUI + H3 PRISM base
-if RESOLVED_H3_PROFILE == 'toybox_selflift':
-    required_gb += 13
+# 動態計算實際磁碟需求 + 16 GiB 安全緩衝
+if RESOLVED_H3_BACKEND == 'tela':
+    dit_gb = 21 if RESOLVED_TELA_QUANT == 'int8' else 13
+    enc_gb = 9 if RESOLVED_PLATO_KEY == '4b' else (18 if RESOLVED_PLATO_KEY == '8b' else 16)
+    required_gb = (12 if (INSTALL_KREA2 or INSTALL_PH3_IMAGE) else 2) + dit_gb + enc_gb + 5
+else:
+    required_gb = 12 + 37  # ComfyUI + H3 PRISM base
+    if RESOLVED_H3_PROFILE == 'toybox_selflift':
+        required_gb += 13
+
 if INSTALL_KREA2:
     required_gb += 18
 if INSTALL_PH3_IMAGE:
     required_gb += 10
 if INCLUDE_LOCAL_REWRITER:
     required_gb += 7
-safe_required_gb = required_gb + 18
+safe_required_gb = required_gb + 16
 
 print(f'GPU: {gpu_name} | capability {cap} | VRAM {GPU_VRAM_GB:.1f} GiB | driver {drv}')
-print(f'選定 H3 方案：{RESOLVED_H3_PROFILE}（來源：{H3_PROFILE}）')
-print(f'磁碟可用：{free_gb:.1f} GiB | 本次勾選預估需：{required_gb} GiB（含 18 GiB 緩衝：{safe_required_gb} GiB）')
+print(f"🧭 H3 影片後端：{RESOLVED_H3_BACKEND} — {BACKEND_INFO['reason']}")
+if RESOLVED_H3_BACKEND == 'tela':
+    print(f'⚡ Tela 設定：version={TELA_VERSION} | quant={RESOLVED_TELA_QUANT} | plato_key={RESOLVED_PLATO_KEY}')
+else:
+    print(f'🧩 ComfyUI H3 方案：{RESOLVED_H3_PROFILE}（來源：{H3_PROFILE}）')
+print(f'磁碟可用：{free_gb:.1f} GiB | 本次勾選預估需：{required_gb} GiB（含 16 GiB 緩衝：{safe_required_gb} GiB）')
 
-if cap < (8, 0):
-    raise RuntimeError(f'算力 {cap} 低於 8.0，跑不動 H3 int8 模型，請換 L4、A100 或 H100。')
-if int(drv.split('.')[0]) < 580:
-    raise RuntimeError(f'驅動 {drv} 低於 580（H3 int8 ConvRot 需要 CUDA 13），請換一台執行階段。')
 if free_gb < safe_required_gb:
     tips = []
     if INCLUDE_LOCAL_REWRITER:
         tips.append('取消 INCLUDE_LOCAL_REWRITER (-7 GB)')
     if INSTALL_PH3_IMAGE:
         tips.append('取消 INSTALL_PH3_IMAGE (-10 GB)')
-    if RESOLVED_H3_PROFILE == 'toybox_selflift':
+    if RESOLVED_H3_BACKEND == 'tela' and RESOLVED_PLATO_KEY != '4b':
+        tips.append('開啟 TELA_PLATO_KEY=4b 省文字編碼器空間')
+    if RESOLVED_H3_BACKEND == 'comfyui' and RESOLVED_H3_PROFILE == 'toybox_selflift':
         tips.append('改選 H3_PROFILE=prism_lite (-13 GB)')
     if INSTALL_KREA2:
         tips.append('若只跑影片可取消 INSTALL_KREA2 (-18 GB)')
@@ -553,20 +596,7 @@ try:
 except Exception:
     print('ℹ️ 未設定 HF_TOKEN，將使用匿名下載')
 
-def git_sync(url: str, dest: Path, branch: str = '') -> None:
-    if not dest.exists():
-        cmd = ['git', 'clone', '--depth', '1']
-        if branch:
-            cmd += ['--branch', branch]
-        cmd += [url, str(dest)]
-        subprocess.run(cmd, check=True)
-    else:
-        subprocess.run(['git', '-C', str(dest), 'pull', '--ff-only'], check=False)
-
-COMFY = Path('/content/ComfyUI')
-STUDIO = Path('/content/krea2-persona-studio')
 git_sync('https://github.com/Comfy-Org/ComfyUI.git', COMFY)
-git_sync('https://github.com/ModernChen/krea2-persona-studio.git', STUDIO, branch=REPO_BRANCH)
 
 if not (torch.version.cuda or '').startswith('13'):
     print('⚙️ 安裝 CUDA 13 版 PyTorch（H3 int8 ConvRot 權重需要）...')
@@ -584,28 +614,42 @@ fix_dir = COMFY / 'custom_nodes' / 'colab_userdata_slash_fix'
 fix_dir.mkdir(parents=True, exist_ok=True)
 (fix_dir / '__init__.py').write_text(SLASH_FIX_SRC, encoding='utf-8')
 
-h3_nodes = {
-    'ComfyUI-H3-Motion-Context': 'https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context.git',
-}
-if RESOLVED_H3_PROFILE == 'toybox_selflift':
-    h3_nodes['minimax-h3-audio-t8'] = 'https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git'
-    h3_nodes['comfyui-SelfLift'] = 'https://github.com/facok/comfyui-SelfLift.git'
+if RESOLVED_H3_BACKEND == 'comfyui':
+    h3_nodes = {
+        'ComfyUI-H3-Motion-Context': 'https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context.git',
+    }
+    if RESOLVED_H3_PROFILE == 'toybox_selflift':
+        h3_nodes['minimax-h3-audio-t8'] = 'https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git'
+        h3_nodes['comfyui-SelfLift'] = 'https://github.com/facok/comfyui-SelfLift.git'
+    for name, url in h3_nodes.items():
+        print(f'📦 安裝節點包：{name}')
+        git_sync(url, COMFY / 'custom_nodes' / name)
 
-for name, url in h3_nodes.items():
-    print(f'📦 安裝節點包：{name}')
-    git_sync(url, COMFY / 'custom_nodes' / name)
+TELA_BIN = str(Path.home() / '.local' / 'bin' / 'tela')
+if RESOLVED_H3_BACKEND == 'tela':
+    if not Path(TELA_BIN).is_file() and not shutil.which('tela'):
+        print(f'⚡ 安裝 sfumato-ai/tela v{TELA_VERSION} 裸機引擎...')
+        env_inst = os.environ.copy()
+        env_inst['TELA_VERSION'] = TELA_VERSION
+        subprocess.run(
+            ['bash', '-lc', 'curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh'],
+            check=True,
+            env=env_inst,
+        )
+    if shutil.which('tela'):
+        TELA_BIN = shutil.which('tela') or TELA_BIN
+    os.environ['TELA_MODELS'] = str(COMFY / 'models')
+    os.environ['COMFYUI_MODELS'] = str(COMFY / 'models')
+    doc_proc = subprocess.run([TELA_BIN, 'doctor', '--json'], capture_output=True, text=True, check=False)
+    print('🩺 tela doctor：', (doc_proc.stdout or doc_proc.stderr).strip()[:400])
 
-if str(STUDIO) not in sys.path:
-    sys.path.insert(0, str(STUDIO))
-
-from comfy_modular import detect_gpu_tier
 GPU_TIER = detect_gpu_tier(GPU_VRAM_GB, gpu_name)
 print(f"🚀 GPU 分級：{GPU_TIER['label']} — {GPU_TIER['note']}")
-print('✅ 環境與節點安裝完成！')
+print('✅ 環境與引擎安裝完成！')
 """
         ),
         _code(
-            """#@title ② 逐檔下載所選模型（搬移後立刻清暫存，絕不雙倍佔硬碟）
+            """#@title ② 逐檔下載所選模型（Tela 與 ComfyUI 共用 models/ 目錄，零重複佔硬碟）
 SYNC_PERSONA_LORAS = True  #@param {type:"boolean"}
 PERSONA_DRIVE_ROOT = "/content/drive/MyDrive/Krea2_AutoPipeline/outputs"  #@param {type:"string"}
 
@@ -617,51 +661,77 @@ os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'
 COMFY = Path('/content/ComfyUI')
 HF_TMP = Path('/content/hf_tmp')
 
-# MiniMax H3 基礎模型（約 37 GB）
-FILES = [
-    ('OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM', 'Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors', 'diffusion_models'),
-    ('Comfy-Org/MiniMax-H3', 'text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', 'text_encoders'),
-    ('Comfy-Org/MiniMax-H3', 'vae/minimax_h3_video_vae_int8_convrot.safetensors', 'vae'),
-    ('Comfy-Org/MiniMax-H3', 'vae/minimax_h3_audio_vae_fp32.safetensors', 'vae'),
-]
+from comfy_modular.tela_client import (
+    PLATO_KEY_PRESETS,
+    TELA_DIT_SPECS,
+    TELA_FULL_TEXT_ENCODER_32B,
+    TELA_SHARED_H3_FILES,
+)
 
-if RESOLVED_H3_PROFILE == 'toybox_selflift':
-    ASSETS = 'dseditor/minimax-h3-studio-assets'
+# 每個項目為 (repo_id, hf_path, subfolder, repo_type)
+FILES = []
+
+if RESOLVED_H3_BACKEND == 'tela':
+    dit = TELA_DIT_SPECS[RESOLVED_TELA_QUANT]
+    FILES.append((dit['repo_id'], dit['hf_path'], dit['subfolder'], 'model'))
+    for repo_id, hf_path, subfolder in TELA_SHARED_H3_FILES:
+        FILES.append((repo_id, hf_path, subfolder, 'model'))
+    if RESOLVED_PLATO_KEY in PLATO_KEY_PRESETS:
+        pk = PLATO_KEY_PRESETS[RESOLVED_PLATO_KEY]
+        FILES.append((pk['key_repo_id'], pk['key_hf_path'], 'plato_keys', pk['key_repo_type']))
+        FILES.append((pk['encoder_repo_id'], pk['encoder_hf_path'], 'text_encoders', pk['encoder_repo_type']))
+    else:
+        FILES.append((
+            TELA_FULL_TEXT_ENCODER_32B['repo_id'],
+            TELA_FULL_TEXT_ENCODER_32B['hf_path'],
+            TELA_FULL_TEXT_ENCODER_32B['subfolder'],
+            'model',
+        ))
+else:
+    # ComfyUI MiniMax H3 基礎模型（約 37 GB）
     FILES += [
-        ('Comfy-Org/MiniMax-H3', 'loras/pika_h3_flex_ref2va_v1_bf16.safetensors', 'loras'),
-        (ASSETS, 'loras/minimax_h3_turbo_v4_step600_ema_DasiwaREF2VAHybridV1_0_curveproj1025_compat_v001.safetensors', 'loras'),
-        (ASSETS, 'loras/MysticXXX_MMH3-V2.safetensors', 'loras'),
-        (ASSETS, 'loras/H3_Combat_V2.safetensors', 'loras'),
-        (ASSETS, 'loras/Motion_Repair.safetensors', 'loras'),
-        (ASSETS, 'loras/H3_SPEED_slider.safetensors', 'loras'),
-        (ASSETS, 'semantic_bridge/t8_compat/BUNNY_H3_ActionLogic_Bridge_V1_T8_Compat.safetensors', 'semantic_bridge/t8_compat'),
-        (ASSETS, 'latent_upscale_models/minimax_h3_latent_upscaler_3d_fp16_V2.safetensors', 'latent_upscale_models'),
+        ('OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM', 'Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors', 'diffusion_models', 'model'),
+        ('Comfy-Org/MiniMax-H3', 'text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', 'text_encoders', 'model'),
+        ('Comfy-Org/MiniMax-H3', 'vae/minimax_h3_video_vae_int8_convrot.safetensors', 'vae', 'model'),
+        ('Comfy-Org/MiniMax-H3', 'vae/minimax_h3_audio_vae_fp32.safetensors', 'vae', 'model'),
     ]
+    if RESOLVED_H3_PROFILE == 'toybox_selflift':
+        ASSETS = 'dseditor/minimax-h3-studio-assets'
+        FILES += [
+            ('Comfy-Org/MiniMax-H3', 'loras/pika_h3_flex_ref2va_v1_bf16.safetensors', 'loras', 'model'),
+            (ASSETS, 'loras/minimax_h3_turbo_v4_step600_ema_DasiwaREF2VAHybridV1_0_curveproj1025_compat_v001.safetensors', 'loras', 'model'),
+            (ASSETS, 'loras/MysticXXX_MMH3-V2.safetensors', 'loras', 'model'),
+            (ASSETS, 'loras/H3_Combat_V2.safetensors', 'loras', 'model'),
+            (ASSETS, 'loras/Motion_Repair.safetensors', 'loras', 'model'),
+            (ASSETS, 'loras/H3_SPEED_slider.safetensors', 'loras', 'model'),
+            (ASSETS, 'semantic_bridge/t8_compat/BUNNY_H3_ActionLogic_Bridge_V1_T8_Compat.safetensors', 'semantic_bridge/t8_compat', 'model'),
+            (ASSETS, 'latent_upscale_models/minimax_h3_latent_upscaler_3d_fp16_V2.safetensors', 'latent_upscale_models', 'model'),
+        ]
 
 if INCLUDE_LOCAL_REWRITER:
-    FILES.append(('dseditor/minimax-h3-studio-assets', 'text_encoders/minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors', 'text_encoders'))
+    FILES.append(('dseditor/minimax-h3-studio-assets', 'text_encoders/minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors', 'text_encoders', 'model'))
 
 if INSTALL_KREA2:
     FILES += [
-        ('Comfy-Org/Krea-2', 'split_files/diffusion_models/krea2_turbo_fp8_scaled.safetensors', 'diffusion_models'),
-        ('Comfy-Org/Krea-2', 'split_files/text_encoders/qwen3vl_4b_fp8_scaled.safetensors', 'text_encoders'),
-        ('Comfy-Org/Krea-2', 'split_files/vae/qwen_image_vae.safetensors', 'vae'),
+        ('Comfy-Org/Krea-2', 'split_files/diffusion_models/krea2_turbo_fp8_scaled.safetensors', 'diffusion_models', 'model'),
+        ('Comfy-Org/Krea-2', 'split_files/text_encoders/qwen3vl_4b_fp8_scaled.safetensors', 'text_encoders', 'model'),
+        ('Comfy-Org/Krea-2', 'split_files/vae/qwen_image_vae.safetensors', 'vae', 'model'),
     ]
 
 if INSTALL_PH3_IMAGE:
     FILES += [
-        ('PrunaAI/P-H3-Image-Comfy', 'loras/p-h3-image_lora_bf16.safetensors', 'loras'),
-        ('PrunaAI/P-H3-Image-Comfy', 'text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors', 'text_encoders'),
-        ('PrunaAI/P-H3-Image-Comfy', 'vae/p-h3-image_vae_int8_convrot.safetensors', 'vae'),
+        ('PrunaAI/P-H3-Image-Comfy', 'loras/p-h3-image_lora_bf16.safetensors', 'loras', 'model'),
+        ('PrunaAI/P-H3-Image-Comfy', 'text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors', 'text_encoders', 'model'),
+        ('PrunaAI/P-H3-Image-Comfy', 'vae/p-h3-image_vae_int8_convrot.safetensors', 'vae', 'model'),
     ]
 
 t0 = time.time()
-for repo_id, hf_path, subfolder in FILES:
+for repo_id, hf_path, subfolder, repo_type in FILES:
     target = COMFY / 'models' / subfolder / Path(hf_path).name
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.is_file():
-        print(f'⬇️ 下載 {Path(hf_path).name} ...')
-        got = Path(hf_hub_download(repo_id=repo_id, filename=hf_path, local_dir=str(HF_TMP)))
+        print(f'⬇️ 下載 {Path(hf_path).name} ({repo_id}) ...')
+        got = Path(hf_hub_download(repo_id=repo_id, filename=hf_path, repo_type=repo_type, local_dir=str(HF_TMP)))
         shutil.move(str(got), str(target))
         shutil.rmtree(HF_TMP, ignore_errors=True)
     free_now = shutil.disk_usage('/content').free / (1024 ** 3)
@@ -683,19 +753,22 @@ if SYNC_PERSONA_LORAS:
             synced.append(src.name)
     print('🎭 已同步人物 LoRA：', synced or ['(無)'])
 
-from comfy_modular.adapters.minimax_h3 import check_h3_profile_files
-missing = check_h3_profile_files(COMFY / 'models', RESOLVED_H3_PROFILE)
-if missing:
-    print('⚠️ 下列檔案缺失：', missing)
+if RESOLVED_H3_BACKEND == 'comfyui':
+    from comfy_modular.adapters.minimax_h3 import check_h3_profile_files
+    missing = check_h3_profile_files(COMFY / 'models', RESOLVED_H3_PROFILE)
+    if missing:
+        print('⚠️ 下列檔案缺失：', missing)
+    else:
+        print(f'✅ ComfyUI H3 所有模型檢查齊全（耗時 {(time.time() - t0) / 60:.1f} 分鐘）')
 else:
-    print(f'✅ 所有模型檢查齊全（耗時 {(time.time() - t0) / 60:.1f} 分鐘）')
+    print(f'✅ Tela H3 模型就緒（quant={RESOLVED_TELA_QUANT}｜plato_key={RESOLVED_PLATO_KEY}｜耗時 {(time.time() - t0) / 60:.1f} 分鐘）')
 """
         ),
         _code(
             """#@title ③ 啟動無頭 ComfyUI 引擎（80GB 卡自動啟用 --highvram ＋ 輸出直寫 Drive）
 SAVE_TO_DRIVE = True  #@param {type:"boolean"}
 
-import subprocess, sys, time, torch, urllib.request
+import os, subprocess, sys, time, torch, urllib.request
 from pathlib import Path
 
 COMFY = Path('/content/ComfyUI')
@@ -752,11 +825,13 @@ else:
     print(Path('/content/comfyui.log').read_text(encoding='utf-8', errors='ignore')[-3000:])
     raise RuntimeError('ComfyUI 啟動失敗')
 
-print(f"🚀 跨模態無頭 ComfyUI 已啟動（{GPU_TIER['label']}｜輸出：{OUTPUT_ROOT}）")
+os.environ['TELA_MODELS'] = str(COMFY / 'models')
+os.environ['COMFYUI_MODELS'] = str(COMFY / 'models')
+print(f"🚀 跨模態無頭 ComfyUI 已啟動（{GPU_TIER['label']}｜H3 後端：{RESOLVED_H3_BACKEND}｜輸出：{OUTPUT_ROOT}）")
 """
         ),
         _code(
-            """#@title ④ 跨模態流水線：Krea 2 定妝照 → MiniMax H3 說話短片（自動依 GPU 畫質分級 ＋ 防燒點數自動斷線）
+            """#@title ④ 跨模態流水線：Krea 2 定妝照 → MiniMax H3 說話短片（自動路由 Tela/ComfyUI ＋ 防燒點數自動斷線）
 PORTRAIT_PROMPT = "k2char, single woman in beige trench coat at an outdoor Parisian cafe during golden hour, medium close-up portrait, 35mm film"  #@param {type:"string"}
 VIDEO_PROMPT = "subject_definitions:\\n<Subject 1> is the young woman in <Picture 1>, wearing a beige trench coat.\\nsummary:\\n[reference generation] <Subject 1> smiles warmly at the camera and speaks gently in Chinese.\\ndetailed_description:\\nSingle medium close-up shot with subtle push-in. <Subject 1> speaks clearly in Chinese: <d>[Chinese] (S1) 嗨，今天天氣真好，我們一起喝杯咖啡吧！</d>\\noverall_soundscape:\\nGentle outdoor cafe ambience.\\nnon_diegetic_music:\\nSoft acoustic guitar background."  #@param {type:"string"}
 SECONDS = 8  #@param {type:"slider", min:5, max:15, step:1}
@@ -765,11 +840,13 @@ VIDEO_QUALITY = "auto"  #@param ["auto", "480p (0.4MP)", "720p (0.9MP)", "1080p 
 CUSTOM_MP = 0.9  #@param {type:"number"}
 FAST_MODE = "auto"  #@param ["auto", "fast", "normal"]
 ACTION_INTENSITY = "off"  #@param ["off", "low", "mid", "high"]
+#@markdown ### Tela 選配超分放大（僅 Tela 後端生效）
+TELA_UPSCALER = "none"  #@param ["none", "relayvsr", "seedvr2"]
 SEED = -1  #@param {type:"integer"}
 #@markdown ### 🛡️ 高階卡防燒點數開關：跑完存檔後 5 秒自動釋放 Colab GPU 停止計費
 AUTO_DISCONNECT_WHEN_DONE = False  #@param {type:"boolean"}
 
-import sys, time, torch
+import os, sys, time, torch
 from pathlib import Path
 from IPython.display import Image as _IPyImage, Video as _IPyVideo, display
 
@@ -777,7 +854,15 @@ STUDIO = Path('/content/krea2-persona-studio')
 if str(STUDIO) not in sys.path:
     sys.path.insert(0, str(STUDIO))
 
-from comfy_modular import ComfyClient, create_default_compiler, detect_gpu_tier, resolve_video_quality
+from comfy_modular import (
+    ComfyClient,
+    PLATO_KEY_PRESETS,
+    create_default_compiler,
+    detect_gpu_tier,
+    resolve_tela_size_from_mp,
+    resolve_video_quality,
+    run_tela_render_cli,
+)
 
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 24.0
 gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'GPU'
@@ -788,8 +873,9 @@ video_mp, use_fast_mode = resolve_video_quality(
     custom_mp=float(CUSTOM_MP),
     fast_mode_setting=FAST_MODE,
 )
-free_between = bool(tier['free_between_stages'])
-print(f"🎯 GPU 分級：{tier['label']} | 影片解析度：{video_mp} MP | fast_mode={use_fast_mode} | 階段切換釋放顯存={free_between}")
+# 切到 Tela 後端時，階段 1 完成必釋放 ComfyUI VRAM 避免兩套引擎互搶顯存
+free_between = True if RESOLVED_H3_BACKEND == 'tela' else bool(tier['free_between_stages'])
+print(f"🎯 GPU 分級：{tier['label']} | H3 後端：{RESOLVED_H3_BACKEND} | 解析度：{video_mp} MP | 階段釋放顯存={free_between}")
 
 COMFY = Path('/content/ComfyUI')
 compiler = create_default_compiler()
@@ -815,23 +901,55 @@ try:
     portrait_file = img_res.downloaded_paths[0]
     display(_IPyImage(filename=str(portrait_file), width=480))
 
-    uploaded_ref = client.upload_image(portrait_file)
-    h3_compiled = compiler.compile({
-        'adapter': 'minimax_h3',
-        'task': 'ref2va',
-        'prompt': VIDEO_PROMPT.replace('\\\\n', '\\n'),
-        'size': {'aspect': '16:9', 'megapixels': video_mp},
-        'duration_seconds': float(SECONDS),
-        'h3': {'acceleration_profile': RESOLVED_H3_PROFILE, 'intensity': ACTION_INTENSITY},
-        'sampler': {'seed': int(SEED), 'fast_mode': use_fast_mode},
-        'inputs': {'images': [{'comfy_name': uploaded_ref, 'role': 'ref'}]},
-        'output': {'filename_prefix': 'Krea2_H3/video'},
-    })
-    print(f'🎬 階段 2/2：MiniMax H3 ({RESOLVED_H3_PROFILE}, {video_mp}MP) 生成 {SECONDS} 秒影音短片...')
-    vid_res = client.run_compiled(h3_compiled, out_dir=DATA / 'stage2_videos', on_progress=_progress, free_after=free_between)
-    for p in vid_res.downloaded_paths:
-        print('✅ 成品影片：', p)
-        display(_IPyVideo(filename=str(p), embed=True, width=512))
+    resolved_prompt = VIDEO_PROMPT.replace('\\\\n', '\\n')
+    if RESOLVED_H3_BACKEND == 'tela':
+        tela_size = resolve_tela_size_from_mp(video_mp, '16:9')
+        tela_steps = 6 if use_fast_mode else 8
+        pk_file = ''
+        te_file = ''
+        if RESOLVED_PLATO_KEY in PLATO_KEY_PRESETS:
+            pk = PLATO_KEY_PRESETS[RESOLVED_PLATO_KEY]
+            pk_file = pk['key_filename']
+            te_file = pk['encoder_filename']
+        out_mp4 = DATA / 'stage2_videos' / f'tela_h3_{int(time.time())}.mp4'
+        print(f'⚡ 階段 2/2：Tela 裸機引擎 ({RESOLVED_TELA_QUANT}, plato={RESOLVED_PLATO_KEY}, {tela_size}, {tela_steps} steps) 生成 {SECONDS} 秒影音短片...')
+        t0 = time.time()
+        rendered = run_tela_render_cli(
+            prompt=resolved_prompt,
+            out_path=out_mp4,
+            tela_bin=TELA_BIN,
+            ref_images=[portrait_file],
+            seconds=float(SECONDS),
+            size=tela_size,
+            quant=RESOLVED_TELA_QUANT,
+            steps=tela_steps,
+            seed=int(SEED),
+            plato_key=pk_file,
+            text_encoder=te_file,
+            upscaler=TELA_UPSCALER,
+            models_dir=str(COMFY / 'models'),
+            env_extra={'COMFYUI_MODELS': str(COMFY / 'models')},
+        )
+        print(f'✅ Tela 成品影片（{time.time() - t0:.1f}s）：', rendered)
+        display(_IPyVideo(filename=str(rendered), embed=True, width=512))
+    else:
+        uploaded_ref = client.upload_image(portrait_file)
+        h3_compiled = compiler.compile({
+            'adapter': 'minimax_h3',
+            'task': 'ref2va',
+            'prompt': resolved_prompt,
+            'size': {'aspect': '16:9', 'megapixels': video_mp},
+            'duration_seconds': float(SECONDS),
+            'h3': {'acceleration_profile': RESOLVED_H3_PROFILE, 'intensity': ACTION_INTENSITY},
+            'sampler': {'seed': int(SEED), 'fast_mode': use_fast_mode},
+            'inputs': {'images': [{'comfy_name': uploaded_ref, 'role': 'ref'}]},
+            'output': {'filename_prefix': 'Krea2_H3/video'},
+        })
+        print(f'🎬 階段 2/2：ComfyUI MiniMax H3 ({RESOLVED_H3_PROFILE}, {video_mp}MP) 生成 {SECONDS} 秒影音短片...')
+        vid_res = client.run_compiled(h3_compiled, out_dir=DATA / 'stage2_videos', on_progress=_progress, free_after=free_between)
+        for p in vid_res.downloaded_paths:
+            print('✅ 成品影片：', p)
+            display(_IPyVideo(filename=str(p), embed=True, width=512))
 finally:
     client.close()
 
