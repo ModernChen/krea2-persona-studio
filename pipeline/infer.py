@@ -17,6 +17,8 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 8,
         "default_guidance": 0.0,
         "vram_full_gb": 38.0,
+        "vram_offload_gb": 30.0,
+        "vram_fp8_offload_gb": 18.0,
         "gated": True,
     },
     "raw": {
@@ -25,6 +27,8 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 28,
         "default_guidance": 4.0,
         "vram_full_gb": 38.0,
+        "vram_offload_gb": 30.0,
+        "vram_fp8_offload_gb": 18.0,
         "gated": True,
     },
     "z-image-turbo": {
@@ -33,6 +37,8 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 9,  # 9 steps == 8 DiT forwards per official model card
         "default_guidance": 0.0,
         "vram_full_gb": 18.0,
+        "vram_offload_gb": 18.0,
+        "vram_fp8_offload_gb": 12.0,  # ~6.15GB FP8 transformer + ~8GB Qwen3-4B fits T4 (14.6GB) via model_cpu_offload
         "gated": False,
     },
     "qwen-image-turbo": {
@@ -41,6 +47,8 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_steps": 8,
         "default_guidance": None,  # Uses checkpoint's built-in schedule
         "vram_full_gb": 38.0,
+        "vram_offload_gb": 30.0,
+        "vram_fp8_offload_gb": 18.0,
         "gated": False,
     },
     "flux2-klein": {
@@ -50,6 +58,7 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "default_guidance": 1.0,
         "vram_full_gb": 18.0,
         "vram_offload_gb": 12.0,
+        "vram_fp8_offload_gb": 8.0,
         "gated": False,
     },
 }
@@ -83,7 +92,8 @@ def resolve_model_preset(model: str) -> Dict[str, Any]:
             "default_steps": 4 if is_klein else (8 if is_turbo else 28),
             "default_guidance": 1.0 if is_klein else (0.0 if is_turbo else 4.0),
             "vram_full_gb": 38.0,
-            "vram_offload_gb": 12.0 if is_klein else 18.0,
+            "vram_offload_gb": 12.0 if is_klein else 30.0,
+            "vram_fp8_offload_gb": 8.0 if is_klein else 18.0,
             "gated": False,
         }
     supported = ", ".join(MODEL_PRESETS.keys())
@@ -108,7 +118,8 @@ def optimize_krea2_memory(
     vram_gb: float,
     dtype: Any,
     vram_full_gb: float = 38.0,
-    vram_offload_gb: float = 18.0,
+    vram_offload_gb: float = 30.0,
+    vram_fp8_offload_gb: float = 18.0,
 ) -> str:
     """Configure Diffusers VRAM strategy for A100 (>=38GB), L4 (22-24GB), and <=16GB GPUs."""
     import torch
@@ -121,8 +132,23 @@ def optimize_krea2_memory(
         pipe.to("cuda")
         return "full_gpu_bf16"
 
-    # L4 (22GB) / 24GB GPUs for 12B+ models: FP8 layerwise weight casting cuts transformer VRAM ~50%.
-    if vram_gb >= 18.0 and hasattr(pipe, "transformer") and hasattr(pipe.transformer, "enable_layerwise_casting"):
+    # Use unquantized model_cpu_offload when the largest single component fits in VRAM (e.g. 4B FLUX.2-klein on 14.6GB T4)
+    if vram_gb >= vram_offload_gb and hasattr(pipe, "enable_model_cpu_offload"):
+        try:
+            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            pipe.enable_model_cpu_offload()
+            return "model_cpu_offload"
+        except Exception as exc:
+            print(f"⚠️ model_cpu_offload 不可用（{exc}），嘗試 FP8 layerwise casting...", flush=True)
+
+    # FP8 layerwise weight casting cuts transformer VRAM ~50% while keeping BF16 compute:
+    # enables 12.9B Krea 2 on L4 (22GB) and 6B Z-Image-Turbo on T4 (14.6GB) without block-level CPU thrashing.
+    if (
+        vram_gb >= vram_fp8_offload_gb
+        and hasattr(pipe, "transformer")
+        and hasattr(pipe.transformer, "enable_layerwise_casting")
+    ):
         try:
             pipe.transformer.enable_layerwise_casting(
                 storage_dtype=torch.float8_e4m3fn,
@@ -133,17 +159,7 @@ def optimize_krea2_memory(
             pipe.enable_model_cpu_offload()
             return "fp8_layerwise_casting+model_offload"
         except Exception as exc:
-            print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 model_cpu_offload...", flush=True)
-
-    # Use model_cpu_offload when the largest component fits in VRAM (e.g. 4B FLUX.2-klein on 14.6GB T4)
-    if vram_gb >= vram_offload_gb and hasattr(pipe, "enable_model_cpu_offload"):
-        try:
-            if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-                pipe.vae.enable_tiling()
-            pipe.enable_model_cpu_offload()
-            return "model_cpu_offload"
-        except Exception as exc:
-            print(f"⚠️ model_cpu_offload 不可用（{exc}），改用 group offload...", flush=True)
+            print(f"⚠️ FP8 layerwise casting 不可用（{exc}），改用 group offload...", flush=True)
 
     # Note: do NOT combine vae.enable_tiling() + use_stream=True with group offload (causes CPU/CUDA device mismatch in tiled_decode)
     if hasattr(pipe, "enable_group_offload"):
@@ -189,7 +205,8 @@ class Krea2Generator:
         self.default_steps: int = preset["default_steps"]
         self.default_guidance: Optional[float] = preset.get("default_guidance")
         self.vram_full_gb: float = float(preset.get("vram_full_gb") or 38.0)
-        self.vram_offload_gb: float = float(preset.get("vram_offload_gb") or 18.0)
+        self.vram_offload_gb: float = float(preset.get("vram_offload_gb") or 30.0)
+        self.vram_fp8_offload_gb: float = float(preset.get("vram_fp8_offload_gb") or 18.0)
 
         gpu_name, vram_gb, is_high_vram = detect_gpu()
         self.is_high_vram = is_high_vram
@@ -205,6 +222,7 @@ class Krea2Generator:
             dtype=dtype,
             vram_full_gb=self.vram_full_gb,
             vram_offload_gb=self.vram_offload_gb,
+            vram_fp8_offload_gb=self.vram_fp8_offload_gb,
         )
         self.gen_device = "cuda" if self.memory_mode == "full_gpu_bf16" else "cpu"
 
