@@ -158,14 +158,42 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
 
     def test_ensure_session_allocates_new_gpu(self) -> None:
         with patch.object(mod, "is_session_active", return_value=False), patch.object(
+            mod, "_list_server_endpoints", return_value=[]
+        ), patch.object(
             mod, "run_colab", return_value=_completed("[colab] Session READY.")
         ) as mock_run:
             info = mod.ensure_session("krea2", gpu="A100", high_mem=True)
             self.assertTrue(info["created"])
             self.assertEqual(info["gpu"], "A100")
             mock_run.assert_called_once_with(
-                ["new", "-s", "krea2", "--gpu", "A100", "--high-mem"], check=True
+                ["new", "-s", "krea2", "--gpu", "A100", "--high-mem"],
+                check=True,
+                extra_env={"COLAB_CLI_ASSIGN_RETRIES": "0"},
             )
+
+    def test_ensure_session_reconciles_delayed_l4_after_503(self) -> None:
+        with patch.object(mod, "is_session_active", return_value=False), patch.object(
+            mod, "_list_server_endpoints", return_value=["old-ep"]
+        ), patch.object(
+            mod, "run_colab", side_effect=RuntimeError("Backend returned HTTP 503 while allocating L4")
+        ), patch.object(mod.time, "sleep", return_value=None), patch.object(
+            mod,
+            "adopt_untracked_assignment",
+            side_effect=[None, {"session": "krea2", "endpoint": "gpu-l4-new", "accelerator": "L4"}],
+        ) as mock_adopt:
+            info = mod.ensure_session("krea2", gpu="L4", reconcile_delays=(1, 1))
+            self.assertTrue(info["created"])
+            self.assertTrue(info["reconciled_after_503"])
+            self.assertEqual(info["endpoint"], "gpu-l4-new")
+            self.assertEqual(mock_adopt.call_count, 2)
+
+    def test_resolve_hf_token_prefers_hf_prefix(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"HF_TOKEN": "stale_non_hf_key_53_chars", "HUGGING_FACE_HUB_TOKEN": "hf_valid_token_abc"},
+            clear=False,
+        ):
+            self.assertEqual(mod.resolve_hf_token(), "hf_valid_token_abc")
 
     def test_upload_file_skips_when_remote_sha_matches(self) -> None:
         with tempfile.NamedTemporaryFile(delete=False) as tf:
