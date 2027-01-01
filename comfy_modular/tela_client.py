@@ -95,6 +95,13 @@ TELA_FULL_TEXT_ENCODER_32B = {
 
 TELA_PIKA_REF2VA_LORA = "pika_h3_flex_ref2va_v1_bf16.safetensors"
 
+TELA_FUN_CONTROLNET_SPEC: Dict[str, str] = {
+    "repo_id": "Comfy-Org/MiniMax-H3",
+    "hf_path": "model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+    "subfolder": "model_patches",
+    "filename": "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+}
+
 
 class TelaError(RuntimeError):
     """Raised when `tela` CLI or `tela serve` returns an error."""
@@ -144,6 +151,7 @@ def build_tela_render_command(
     out_path: str | Path,
     tela_bin: str = "tela",
     ref_images: Sequence[str | Path] = (),
+    ref_videos: Sequence[str | Path] = (),
     seconds: float = 8.0,
     size: str = "832x480",
     quant: str = "int4",
@@ -155,6 +163,11 @@ def build_tela_render_command(
     text_encoder: str = "",
     plato_key: str = "",
     upscaler: str = "",
+    controlnet: str = "",
+    control_video: str | Path = "",
+    control_strength: float = 1.0,
+    control_start: float = 0.0,
+    control_end: float = 0.8,
     models_dir: str = "",
     vram_budget: str = "",
     spark: bool = True,
@@ -167,6 +180,21 @@ def build_tela_render_command(
     if q not in TELA_DIT_SPECS:
         raise ValueError(f"不支援的 quant='{quant}'，請選 int8 | int4 | nvfp4。")
     spec = TELA_DIT_SPECS[q]
+
+    cn_name = str(controlnet or "").strip()
+    cn_video = str(control_video or "").strip()
+    if cn_name.lower() in ("none", "off"):
+        cn_name = ""
+    if cn_name or cn_video:
+        if q != "int8":
+            raise ValueError(
+                f"Tela H3 ControlNet 僅支援 INT8/BF16 DiT（目前 quant='{q}'）；"
+                "請改用 quant='int8' 或改走 ComfyUI 後端。"
+            )
+        if not cn_name:
+            cn_name = TELA_FUN_CONTROLNET_SPEC["filename"]
+        if not cn_video:
+            raise ValueError("啟用 Tela ControlNet 時必須提供 control_video（白模／深度／骨架影片）。")
 
     ckpt = (checkpoint or "").strip() or spec["filename"]
     cmd: List[str] = [
@@ -200,6 +228,15 @@ def build_tela_render_command(
         cleaned = str(ref_img or "").strip()
         if cleaned:
             cmd.extend(["--ref", cleaned])
+
+    for ref_vid in ref_videos:
+        cleaned = str(ref_vid or "").strip()
+        if cleaned:
+            cmd.extend(["--ref", cleaned])
+
+    if cn_name and cn_video:
+        cn_spec = cn_name if ":" in cn_name else f"{cn_name}:{control_strength:g}:{control_start:g}:{control_end:g}"
+        cmd.extend(["--controlnet", cn_spec, "--control", cn_video])
 
     # Default Pika Ref2VA LoRA for 4-bit/NVFP4 checkpoints when using reference images
     eff_lora = (lora or "").strip()
@@ -451,6 +488,7 @@ __all__ = [
     "PLATO_KEY_PRESETS",
     "TELA_DIT_SPECS",
     "TELA_FULL_TEXT_ENCODER_32B",
+    "TELA_FUN_CONTROLNET_SPEC",
     "TELA_PIKA_REF2VA_LORA",
     "TELA_SHARED_H3_FILES",
     "TelaClient",

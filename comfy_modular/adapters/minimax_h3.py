@@ -37,6 +37,7 @@ H3_BASE_MODELS: Dict[str, str] = {
     "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
     "semantic_bridge": "t8_compat/BUNNY_H3_ActionLogic_Bridge_V1_T8_Compat.safetensors",
     "latent_upscaler": "minimax_h3_latent_upscaler_3d_fp16_V2.safetensors",
+    "fun_controlnet": "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
 }
 
 H3_INTENSITY_MULTIPLIERS: Dict[str, float] = {
@@ -106,7 +107,12 @@ H3_ACCELERATION_PROFILES: Dict[str, Dict[str, Any]] = {
 H3_FRAME_EXPR = "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17"
 
 
-def check_h3_profile_files(models_root: str | Path, profile: str = "prism_lite") -> List[str]:
+def check_h3_profile_files(
+    models_root: str | Path,
+    profile: str = "prism_lite",
+    *,
+    include_controlnet: bool = False,
+) -> List[str]:
     """Return list of missing relative model files for the requested H3 profile."""
     if profile not in H3_ACCELERATION_PROFILES:
         raise ValueError(f"Unknown H3 acceleration_profile '{profile}'.")
@@ -124,6 +130,8 @@ def check_h3_profile_files(models_root: str | Path, profile: str = "prism_lite")
         required.append(f"semantic_bridge/{H3_BASE_MODELS['semantic_bridge']}")
     if p.get("use_selflift"):
         required.append(f"latent_upscale_models/{H3_BASE_MODELS['latent_upscaler']}")
+    if include_controlnet:
+        required.append(f"model_patches/{H3_BASE_MODELS['fun_controlnet']}")
     return [rel for rel in required if not (root / rel).is_file()]
 
 

@@ -34,6 +34,20 @@ from .compiler import WorkflowCompiler, create_default_compiler
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MENTION_RE = re.compile(r"@(圖片|图片|Image)\s?(\d+)", re.IGNORECASE)
+VIDEO_MENTION_RE = re.compile(r"@(影片|视频|Video)\s?(\d+)", re.IGNORECASE)
+VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
+
+
+def is_video_filename(filename: str) -> bool:
+    """Return True if filename has a supported video extension."""
+    return Path(str(filename or "")).suffix.lower() in VIDEO_EXTS
+
+
+def is_video_asset(asset: Dict[str, Any]) -> bool:
+    """Determine whether an asset library entry is a video."""
+    if asset.get("media_type") == "video":
+        return True
+    return is_video_filename(str(asset.get("name") or asset.get("file") or ""))
 
 
 def safe_child(base: Path, rel: str) -> Path:
@@ -82,6 +96,34 @@ def resolve_image_mentions(
     return rewritten, chosen
 
 
+def resolve_video_mentions(
+    prompt: str,
+    video_assets: List[Dict[str, Any]],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Resolve @影片N / @视频N / @VideoN mentions against video_assets to <Video N>."""
+    if not video_assets:
+        return prompt, []
+
+    matches = list(VIDEO_MENTION_RE.finditer(prompt))
+    if not matches:
+        return prompt, list(video_assets)
+
+    chosen: List[Dict[str, Any]] = []
+    index_map: Dict[int, int] = {}
+
+    def _replace(m: re.Match[str]) -> str:
+        raw_idx = int(m.group(2)) - 1
+        if raw_idx < 0 or raw_idx >= len(video_assets):
+            return m.group(0)
+        if raw_idx not in index_map:
+            chosen.append(video_assets[raw_idx])
+            index_map[raw_idx] = len(chosen)
+        return f"<Video {index_map[raw_idx]}>"
+
+    rewritten = VIDEO_MENTION_RE.sub(_replace, prompt)
+    return rewritten, chosen
+
+
 class StudioBackend:
     """Stateful backend coordinating asset library, job queue, compiler, and ComfyClient."""
 
@@ -91,6 +133,7 @@ class StudioBackend:
         comfy_url: str = "http://127.0.0.1:8188",
         data_dir: str | Path = "./modular_studio_data",
         loras_dir: Optional[str | Path] = None,
+        model_patches_dir: Optional[str | Path] = None,
         gpu_lock: Optional[threading.Lock] = None,
         enable_ws: bool = True,
         compiler: Optional[WorkflowCompiler] = None,
@@ -104,6 +147,12 @@ class StudioBackend:
         self.jobs_path = self.data_dir / "jobs.json"
         self.stats_path = self.data_dir / "stats.json"
         self.loras_dir = Path(loras_dir) if loras_dir else None
+        if model_patches_dir:
+            self.model_patches_dir: Optional[Path] = Path(model_patches_dir)
+        elif self.loras_dir:
+            self.model_patches_dir = self.loras_dir.parent / "model_patches"
+        else:
+            self.model_patches_dir = None
 
         for d in (self.data_dir, self.library_dir, self.outputs_dir, self.workflows_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -136,6 +185,11 @@ class StudioBackend:
             return []
         return sorted(p.name for p in self.loras_dir.glob("*.safetensors"))
 
+    def scan_model_patches(self) -> List[str]:
+        if not self.model_patches_dir or not self.model_patches_dir.is_dir():
+            return []
+        return sorted(p.name for p in self.model_patches_dir.glob("*.safetensors"))
+
     def status(self) -> Dict[str, Any]:
         from .gpu_profile import detect_gpu_tier
 
@@ -157,13 +211,18 @@ class StudioBackend:
             "adapters": self.compiler.list_adapters(),
             "blocks": self.compiler.list_blocks(),
             "loras": self.scan_loras(),
+            "model_patches": self.scan_model_patches(),
         }
 
     # ---- Asset Library ----
 
     def list_assets(self) -> List[Dict[str, Any]]:
         with self._state_lock:
-            return self._read_json(self.assets_path, [])
+            assets = self._read_json(self.assets_path, [])
+        for a in assets:
+            if "media_type" not in a:
+                a["media_type"] = "video" if is_video_asset(a) else "image"
+        return assets
 
     def add_asset(self, filename: str, raw_bytes: bytes) -> Dict[str, Any]:
         clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(filename).name) or "upload.png"
@@ -171,11 +230,13 @@ class StudioBackend:
         stored_name = f"{asset_id}_{clean_name}"
         dest = self.library_dir / stored_name
         dest.write_bytes(raw_bytes)
+        media_type = "video" if is_video_filename(clean_name) else "image"
 
         item = {
             "id": asset_id,
             "name": clean_name,
             "file": stored_name,
+            "media_type": media_type,
             "size": len(raw_bytes),
             "created": time.time(),
             "url": f"/files/library/{stored_name}",
@@ -207,6 +268,27 @@ class StudioBackend:
 
     # ---- Compile & Run ----
 
+    def _resolve_asset_comfy_name(
+        self,
+        asset: Dict[str, Any],
+        *,
+        upload_to_comfy: bool,
+        upload_cache: Dict[str, str],
+    ) -> str:
+        aid = str(asset["id"])
+        if aid in upload_cache:
+            return upload_cache[aid]
+        if upload_to_comfy:
+            local_path = safe_child(self.library_dir, asset["file"])
+            if is_video_asset(asset):
+                comfy_name = self.client.upload_video(local_path)
+            else:
+                comfy_name = self.client.upload_image(local_path)
+        else:
+            comfy_name = asset["file"]
+        upload_cache[aid] = comfy_name
+        return comfy_name
+
     def _prepare_spec_with_tray(
         self,
         spec: Dict[str, Any],
@@ -215,32 +297,67 @@ class StudioBackend:
         upload_to_comfy: bool = False,
     ) -> Dict[str, Any]:
         prepared = copy.deepcopy(spec)
-        if not tray_ids:
-            return prepared
-
         assets_by_id = {a["id"]: a for a in self.list_assets()}
-        tray_assets = [assets_by_id[aid] for aid in tray_ids if aid in assets_by_id]
-        if not tray_assets:
-            return prepared
+        upload_cache: Dict[str, str] = {}
+
+        tray_assets = [assets_by_id[aid] for aid in (tray_ids or []) if aid in assets_by_id]
+        image_assets = [a for a in tray_assets if not is_video_asset(a)]
+        video_assets = [a for a in tray_assets if is_video_asset(a)]
 
         adapter = str(prepared.get("adapter") or "krea2_turbo")
-        tag_fmt = "picture" if adapter in ("minimax_h3", "ph3_image") else "image"
-        rewritten, chosen = resolve_image_mentions(
-            str(prepared.get("prompt") or ""),
-            tray_assets,
-            tag_format=tag_fmt,
-        )
-        prepared["prompt"] = rewritten
+        prompt_text = str(prepared.get("prompt") or "")
 
-        resolved_imgs: List[Dict[str, Any]] = []
-        for asset in chosen:
-            if upload_to_comfy:
-                comfy_name = self.client.upload_image(safe_child(self.library_dir, asset["file"]))
-            else:
-                comfy_name = asset["file"]
-            resolved_imgs.append({"comfy_name": comfy_name, "role": "ref"})
+        if image_assets:
+            tag_fmt = "picture" if adapter in ("minimax_h3", "ph3_image") else "image"
+            prompt_text, chosen_imgs = resolve_image_mentions(
+                prompt_text,
+                image_assets,
+                tag_format=tag_fmt,
+            )
+            resolved_imgs: List[Dict[str, Any]] = []
+            for asset in chosen_imgs:
+                comfy_name = self._resolve_asset_comfy_name(
+                    asset, upload_to_comfy=upload_to_comfy, upload_cache=upload_cache
+                )
+                resolved_imgs.append({"comfy_name": comfy_name, "role": "ref"})
+            prepared.setdefault("inputs", {})["images"] = resolved_imgs
 
-        prepared.setdefault("inputs", {})["images"] = resolved_imgs
+        # Resolve H3 Fun ControlNet control_video from explicit asset ID or first selected video
+        cn_cfg = (prepared.get("modules") or {}).get("h3_fun_controlnet") or {}
+        cn_enabled = bool(cn_cfg.get("enabled", False))
+        cn_asset_id = str(cn_cfg.pop("control_video_asset_id", "") or "").strip()
+        cn_asset: Optional[Dict[str, Any]] = None
+        if cn_enabled:
+            if cn_asset_id and cn_asset_id in assets_by_id:
+                cn_asset = assets_by_id[cn_asset_id]
+            elif not str(cn_cfg.get("control_video") or "").strip() and video_assets:
+                cn_asset = video_assets[0]
+            if cn_asset is not None:
+                cn_cfg["control_video"] = self._resolve_asset_comfy_name(
+                    cn_asset, upload_to_comfy=upload_to_comfy, upload_cache=upload_cache
+                )
+
+        # Resolve video tray assets -> inputs.videos (@影片N -> <Video N>).
+        # When H3 Fun ControlNet is enabled, avoid double-feeding the control video into
+        # Ref2VA unless the prompt explicitly references @影片N / @VideoN or use_as_ref_video=True.
+        if video_assets:
+            has_video_mention = bool(VIDEO_MENTION_RE.search(prompt_text))
+            use_as_ref = bool(cn_cfg.get("use_as_ref_video", False))
+            if not cn_enabled or has_video_mention or use_as_ref:
+                prompt_text, chosen_vids = resolve_video_mentions(prompt_text, video_assets)
+                h3_cfg = prepared.get("h3") or {}
+                use_audio = bool(h3_cfg.get("ref_video_use_audio", False))
+                resolved_vids: List[Dict[str, Any]] = []
+                for asset in chosen_vids:
+                    comfy_name = self._resolve_asset_comfy_name(
+                        asset, upload_to_comfy=upload_to_comfy, upload_cache=upload_cache
+                    )
+                    resolved_vids.append(
+                        {"comfy_name": comfy_name, "role": "ref", "use_audio": use_audio}
+                    )
+                prepared.setdefault("inputs", {})["videos"] = resolved_vids
+
+        prepared["prompt"] = prompt_text
         return prepared
 
     def compile_spec(

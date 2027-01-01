@@ -509,6 +509,20 @@ class ComfyClient:
         name = up["name"]
         return f"{sub}/{name}" if sub else name
 
+    def upload_video(
+        self,
+        local_path: str | Path,
+        *,
+        overwrite: bool = True,
+        subfolder: str = "",
+        timeout: int = 300,
+    ) -> str:
+        """Upload a video (e.g. clay/depth/pose MP4) into ComfyUI input/ via /upload/image."""
+        p = Path(local_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Video not found: {p}")
+        return self.upload_image(p, overwrite=overwrite, subfolder=subfolder, timeout=timeout)
+
     def queue_prompt(
         self,
         api_prompt: Dict[str, Dict[str, Any]],
