@@ -20,6 +20,7 @@ from .graph import ComfyGraph, GraphNode, GraphValidationError
 from .tela_client import (
     PLATO_KEY_PRESETS,
     TELA_DIT_SPECS,
+    TELA_FUN_CONTROLNET_SPEC,
     TelaClient,
     TelaError,
     build_tela_render_command,
@@ -46,6 +47,7 @@ __all__ = [
     "RunResult",
     "StatsTracker",
     "TELA_DIT_SPECS",
+    "TELA_FUN_CONTROLNET_SPEC",
     "TELA_SUPPORTED_ARCHES",
     "TelaClient",
     "TelaError",

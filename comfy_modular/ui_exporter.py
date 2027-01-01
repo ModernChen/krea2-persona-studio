@@ -449,6 +449,31 @@ NODE_UI_SPECS: Dict[str, NodeUISpec] = {
         output_slots=(("IMAGE", "IMAGE"), ("AUDIO", "AUDIO")),
         widget_keys=("fps", "match_tail"),
     ),
+    "ModelPatchLoader": NodeUISpec(
+        size=(360, 62),
+        input_slots=(),
+        output_slots=(("MODEL_PATCH", "MODEL_PATCH"),),
+        widget_keys=("name",),
+    ),
+    "MiniMaxH3FunControlNetApply": NodeUISpec(
+        size=(340, 210),
+        input_slots=(
+            ("model", "MODEL"),
+            ("model_patch", "MODEL_PATCH"),
+            ("vae", "VAE"),
+            ("control_video", "IMAGE"),
+            ("mask", "MASK"),
+            ("source_video", "IMAGE"),
+        ),
+        output_slots=(("MODEL", "MODEL"),),
+        widget_keys=("strength", "start_percent", "end_percent"),
+    ),
+    "Canny": NodeUISpec(
+        size=(260, 96),
+        input_slots=(("image", "IMAGE"),),
+        output_slots=(("IMAGE", "IMAGE"),),
+        widget_keys=("low_threshold", "high_threshold"),
+    ),
 }
 
 GROUP_COLORS: Dict[str, str] = {

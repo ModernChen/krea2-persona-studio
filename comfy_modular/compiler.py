@@ -124,6 +124,7 @@ def create_default_compiler() -> WorkflowCompiler:
     from .adapters.krea2 import Krea2Adapter
     from .adapters.minimax_h3 import MiniMaxH3Adapter
     from .adapters.ph3_image import PH3ImageAdapter
+    from .blocks.h3_fun_controlnet import H3FunControlNetBlock
     from .blocks.krea2_controlnet import Krea2ControlNetBlock
     from .blocks.krea2_edit import Krea2EditBlock
     from .blocks.krea2_nag import Krea2NAGBlock
@@ -145,6 +146,7 @@ def create_default_compiler() -> WorkflowCompiler:
     compiler.register_block(Krea2ControlNetBlock())
     compiler.register_block(Krea2StyleTransferBlock())
     compiler.register_block(Krea2NAGBlock())
+    compiler.register_block(H3FunControlNetBlock())
     compiler.register_block(MotionContextPreBlock())
     # Stage: post_decode
     compiler.register_block(MotionContextPostBlock())

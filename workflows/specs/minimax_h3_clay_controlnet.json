@@ -1,0 +1,45 @@
+{
+  "adapter": "minimax_h3",
+  "task": "ref2va",
+  "prompt": "subject_definitions:\n<Subject 1> is the young woman in <Picture 1>, with realistic skin texture, natural hair, and wearing a beige trench coat.\nsummary:\n[reference generation] Photorealistic live-action cinematic conversion following the exact 3D camera movement, spatial layout, and body choreography of the structural guide. Completely replace untextured grey clay geometry with realistic materials, natural lighting, and cinematic depth of field.\ndetailed_description:\nContinuous 35mm live-action shot following the exact blocking and camera trajectory. <Subject 1> walks smoothly across a sunlit Parisian courtyard and turns toward the lens with a natural warm expression. Realistic cloth folds, soft golden-hour sunlight, zero clay or mannequin appearance.\noverall_soundscape:\nSoft footsteps on stone pavement, light outdoor breeze, gentle Parisian street ambience.\nnon_diegetic_music:\nSubtle cinematic strings.",
+  "size": {
+    "aspect": "16:9",
+    "megapixels": 0.4
+  },
+  "duration_seconds": 8,
+  "h3": {
+    "acceleration_profile": "prism_lite",
+    "intensity": "off"
+  },
+  "sampler": {
+    "seed": 42,
+    "fast_mode": true
+  },
+  "inputs": {
+    "images": [
+      {
+        "comfy_name": "krea2_character_portrait.png",
+        "role": "ref"
+      }
+    ]
+  },
+  "modules": {
+    "loras": [],
+    "h3_fun_controlnet": {
+      "enabled": true,
+      "patch_name": "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+      "control_video": "clay_previz_24fps.mp4",
+      "preprocess": "canny",
+      "strength": 1.0,
+      "start_percent": 0.0,
+      "end_percent": 0.8
+    },
+    "motion_context": {
+      "enabled": false
+    }
+  },
+  "output": {
+    "filename_prefix": "H3_Modular/clay_to_real",
+    "export_ui_json": true
+  }
+}

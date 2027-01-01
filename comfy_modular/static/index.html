@@ -70,7 +70,11 @@
       padding: 5px; font-size: 11px; text-align: center; cursor: pointer;
     }
     .asset.selected { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
-    .asset img { width: 100%; height: 68px; object-fit: cover; border-radius: 6px; display: block; margin-bottom: 4px; }
+    .asset img, .asset video { width: 100%; height: 68px; object-fit: cover; border-radius: 6px; display: block; margin-bottom: 4px; background: #000; }
+    .subcard {
+      background: rgba(99, 102, 241, 0.06); border: 1px dashed rgba(99, 102, 241, 0.4);
+      border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px;
+    }
     .job {
       background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
       padding: 10px 12px; font-size: 12px; display: flex; flex-direction: column; gap: 6px;
@@ -137,7 +141,7 @@
           </label>
         </div>
 
-        <label>正向提示詞（點右側素材可插入 @圖片1）
+        <label>正向提示詞（點右側圖片插入 @圖片1，點影片插入 @影片1）
           <textarea id="prompt">k2char, single woman in beige trench coat at an outdoor Parisian coffee shop during golden hour, candid 35mm portrait, natural skin texture</textarea>
         </label>
         <label>負向提示詞（Krea 2 Raw 或開啟 Turbo NAG 時生效）
@@ -168,6 +172,37 @@
           </label>
         </div>
 
+        <div id="h3-clay-box" class="subcard" style="display:none">
+          <div class="job-top">
+            <strong style="font-size:13px">🧊 白模／灰模與結構控制（MiniMax H3）</strong>
+            <button type="button" class="secondary" style="padding:5px 10px;font-size:12px" onclick="applyClayPreset()">套用白模轉寫實範本</button>
+          </div>
+          <div class="toggles">
+            <label class="toggle"><input type="checkbox" id="h3-cn-enabled" onchange="syncH3ClayUI()" /> 啟用 Fun ControlNet Union（1:1 鎖結構）</label>
+            <label class="toggle"><input type="checkbox" id="h3-vid-mute" checked /> 忽略參考影片原音（無聲白模必勾）</label>
+          </div>
+          <div id="h3-cn-fields" class="row" style="display:none">
+            <label>ControlNet Patch
+              <select id="h3-cn-patch">
+                <option value="minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors">minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors</option>
+              </select>
+            </label>
+            <label>白模前處理
+              <select id="h3-cn-preprocess">
+                <option value="none">none（深度 / 骨架 / 白模直入）</option>
+                <option value="canny">canny（白模自動抽邊緣線）</option>
+              </select>
+            </label>
+            <label>控制強度 Strength
+              <input id="h3-cn-strength" type="number" value="1.0" step="0.05" min="0" max="2" />
+            </label>
+            <label>結束比例 End %（0.7~0.8 保細節）
+              <input id="h3-cn-end" type="number" value="0.8" step="0.05" min="0.1" max="1.0" />
+            </label>
+          </div>
+          <div class="muted">提示：右側上傳 3D 白模／灰模／深度 .mp4 並點選加入任務盤；不開 ControlNet 則走 H3 原生 Ref2VA 語意參考（&lt;Video 1&gt;），開啟則走 Fun ControlNet 1:1 像素／邊緣鎖定。</div>
+        </div>
+
         <h2>2. 角色 LoRA 與可插拔積木</h2>
         <div class="row">
           <label>人物 LoRA
@@ -194,10 +229,10 @@
 
       <!-- Right: Assets & Job Queue -->
       <div class="card">
-        <h2>3. 參考素材庫（點選加入本次任務盤）</h2>
+        <h2>3. 參考素材庫（圖片 / 白模影片皆可上傳，點選加入任務盤）</h2>
         <div class="btns">
-          <input type="file" id="file-input" accept="image/*" style="width:auto" />
-          <button class="secondary" onclick="uploadAsset()">⬆️ 上傳參考圖</button>
+          <input type="file" id="file-input" accept="image/*,video/*" style="width:auto" />
+          <button class="secondary" onclick="uploadAsset()">⬆️ 上傳圖片 / 影片</button>
         </div>
         <div id="tray" class="tray"></div>
 
@@ -211,17 +246,55 @@
     let selectedAssets = [];
     let cachedAssets = [];
 
+    const DEFAULT_H3_CN_PATCH = 'minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors';
+
+    function isVideoAsset(a) {
+      if (!a) return false;
+      if (a.media_type === 'video') return true;
+      return /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(a.name || a.file || '');
+    }
+
+    function syncH3ClayUI() {
+      const enabled = document.getElementById('h3-cn-enabled').checked;
+      document.getElementById('h3-cn-fields').style.display = enabled ? 'grid' : 'none';
+    }
+
     function syncAdapterUI() {
       const a = document.getElementById('adapter').value;
       const isH3 = a === 'minimax_h3';
       document.getElementById('h3-profile-wrap').style.display = isH3 ? 'flex' : 'none';
       document.getElementById('h3-intensity-wrap').style.display = isH3 ? 'flex' : 'none';
       document.getElementById('h3-sec-wrap').style.display = isH3 ? 'flex' : 'none';
+      document.getElementById('h3-clay-box').style.display = isH3 ? 'flex' : 'none';
+      syncH3ClayUI();
       const taskEl = document.getElementById('task');
       if (isH3) taskEl.value = 'ref2va';
       else if (a === 'ph3_image') taskEl.value = selectedAssets.length ? 'edit' : 't2i';
       else taskEl.value = 't2i';
       document.getElementById('steps').value = a === 'krea2_raw' ? 28 : (isH3 ? 6 : 8);
+    }
+
+    function applyClayPreset() {
+      document.getElementById('adapter').value = 'minimax_h3';
+      syncAdapterUI();
+      document.getElementById('task').value = 'ref2va';
+      document.getElementById('aspect').value = '16:9';
+      document.getElementById('h3-vid-mute').checked = true;
+      const useCn = document.getElementById('h3-cn-enabled').checked;
+      const refLine = useCn
+        ? 'Follow the exact 3D camera path, blocking, and silhouette of the structural control pass.'
+        : 'Follow the exact 3D camera path, blocking, and character motion of @影片1, replacing the untextured grey/white 3D clay model completely with photorealistic materials and natural lighting.';
+      document.getElementById('prompt').value =
+        'subject_definitions:\n' +
+        '<Subject 1> is the person in @圖片1, with realistic skin texture, natural hair, and detailed real-world clothing.\n' +
+        'summary:\n' +
+        `[reference generation] Photorealistic live-action film render. ${refLine}\n` +
+        'detailed_description:\n' +
+        'Continuous 35mm cinematic shot. <Subject 1> performs the exact choreography with natural cloth physics, realistic shadows, and zero clay or mannequin artifacts.\n' +
+        'overall_soundscape:\n' +
+        'Natural real-world ambience and footsteps matching the movement.\n' +
+        'non_diegetic_music:\n' +
+        'Subtle cinematic score.';
     }
 
     function buildSpec() {
@@ -257,8 +330,19 @@
         spec.duration_seconds = parseFloat(document.getElementById('seconds').value || '8');
         spec.h3 = {
           acceleration_profile: document.getElementById('h3-profile').value,
-          intensity: document.getElementById('h3-intensity').value
+          intensity: document.getElementById('h3-intensity').value,
+          ref_video_use_audio: !document.getElementById('h3-vid-mute').checked
         };
+        if (document.getElementById('h3-cn-enabled').checked) {
+          spec.modules.h3_fun_controlnet = {
+            enabled: true,
+            patch_name: document.getElementById('h3-cn-patch').value || DEFAULT_H3_CN_PATCH,
+            preprocess: document.getElementById('h3-cn-preprocess').value || 'none',
+            strength: parseFloat(document.getElementById('h3-cn-strength').value || '1.0'),
+            start_percent: 0.0,
+            end_percent: parseFloat(document.getElementById('h3-cn-end').value || '0.8')
+          };
+        }
       }
       return spec;
     }
@@ -272,6 +356,12 @@
       const prev = sel.value;
       sel.innerHTML = '<option value="">（不掛載）</option>' + (r.loras || []).map(l => `<option value="${l}">${l}</option>`).join('');
       if (prev) sel.value = prev;
+
+      const cnSel = document.getElementById('h3-cn-patch');
+      const prevCn = cnSel.value || DEFAULT_H3_CN_PATCH;
+      const patches = Array.from(new Set([DEFAULT_H3_CN_PATCH, ...(r.model_patches || [])]));
+      cnSel.innerHTML = patches.map(p => `<option value="${p}">${p}</option>`).join('');
+      cnSel.value = patches.includes(prevCn) ? prevCn : DEFAULT_H3_CN_PATCH;
     }
 
     async function refreshAssets() {
@@ -279,14 +369,23 @@
       cachedAssets = r.assets || [];
       const tray = document.getElementById('tray');
       if (!cachedAssets.length) {
-        tray.innerHTML = '<span class="muted">尚無素材，上傳後點選即可用 @圖片1 標記。</span>';
+        tray.innerHTML = '<span class="muted">尚無素材，上傳圖片或白模 .mp4 後點選即可用 @圖片1 / @影片1 標記。</span>';
         return;
       }
+      const byId = Object.fromEntries(cachedAssets.map(a => [a.id, a]));
+      const selImgs = selectedAssets.filter(id => !isVideoAsset(byId[id]));
+      const selVids = selectedAssets.filter(id => isVideoAsset(byId[id]));
+
       tray.innerHTML = cachedAssets.map(a => {
-        const idx = selectedAssets.indexOf(a.id);
-        const badge = idx >= 0 ? `#${idx + 1} ` : '';
-        return `<div class="asset ${idx >= 0 ? 'selected' : ''}" onclick="toggleAsset('${a.id}')">
-          <img src="${a.url}" alt="${a.name}" />
+        const isVid = isVideoAsset(a);
+        const selIdx = isVid ? selVids.indexOf(a.id) : selImgs.indexOf(a.id);
+        const selected = selIdx >= 0;
+        const badge = selected ? (isVid ? `🎬影${selIdx + 1} ` : `🖼️圖${selIdx + 1} `) : (isVid ? '🎬 ' : '');
+        const thumb = isVid
+          ? `<video src="${a.url}" muted playsinline preload="metadata"></video>`
+          : `<img src="${a.url}" alt="${a.name}" />`;
+        return `<div class="asset ${selected ? 'selected' : ''}" onclick="toggleAsset('${a.id}')">
+          ${thumb}
           <div>${badge}${a.name.slice(0, 12)}</div>
         </div>`;
       }).join('');
@@ -297,8 +396,12 @@
       if (i >= 0) selectedAssets.splice(i, 1);
       else {
         selectedAssets.push(id);
+        const byId = Object.fromEntries(cachedAssets.map(a => [a.id, a]));
+        const asset = byId[id];
+        const isVid = isVideoAsset(asset);
+        const sameTypeCount = selectedAssets.filter(aid => isVideoAsset(byId[aid]) === isVid).length;
         const p = document.getElementById('prompt');
-        const tag = `@圖片${selectedAssets.length}`;
+        const tag = isVid ? `@影片${sameTypeCount}` : `@圖片${sameTypeCount}`;
         if (!p.value.includes(tag)) p.value = `${tag} ` + p.value;
       }
       refreshAssets();

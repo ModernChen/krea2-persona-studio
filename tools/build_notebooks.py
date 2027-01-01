@@ -494,6 +494,7 @@ def build_krea2_h3_studio_cells(slash_fix_src: str) -> List[Dict[str, Any]]:
             "H3_PROFILE = 'auto'  #@param ['auto', 'prism_lite', 'toybox_selflift']\n"
             "#@markdown ### 選配模組（會即時納入下方硬碟空間檢查）\n"
             "INSTALL_KREA2 = True  #@param {type:'boolean'}\n"
+            "INSTALL_H3_CONTROLNET = False  #@param {type:'boolean'}\n"
             "INSTALL_PH3_IMAGE = False  #@param {type:'boolean'}\n"
             "INCLUDE_LOCAL_REWRITER = False  #@param {type:'boolean'}\n"
             f"SLASH_FIX_SRC = {slash_fix_src!r}\n"
@@ -539,6 +540,9 @@ from comfy_modular import detect_gpu_tier, resolve_h3_backend, resolve_tela_quan
 BACKEND_INFO = resolve_h3_backend(cap, H3_BACKEND)
 RESOLVED_H3_BACKEND = BACKEND_INFO['backend']
 RESOLVED_TELA_QUANT = resolve_tela_quant(cap, TELA_QUANT) if RESOLVED_H3_BACKEND == 'tela' else 'int8'
+if RESOLVED_H3_BACKEND == 'tela' and INSTALL_H3_CONTROLNET and RESOLVED_TELA_QUANT != 'int8':
+    print(f'ℹ️ 已勾選 INSTALL_H3_CONTROLNET：Tela H3 ControlNet 需 INT8 DiT，自動由 {RESOLVED_TELA_QUANT} 切換為 int8。')
+    RESOLVED_TELA_QUANT = 'int8'
 RESOLVED_PLATO_KEY = TELA_PLATO_KEY if RESOLVED_H3_BACKEND == 'tela' else 'off'
 
 if H3_PROFILE == 'auto':
@@ -558,6 +562,8 @@ else:
 
 if INSTALL_KREA2:
     required_gb += 18
+if INSTALL_H3_CONTROLNET:
+    required_gb += 7
 if INSTALL_PH3_IMAGE:
     required_gb += 10
 if INCLUDE_LOCAL_REWRITER:
@@ -576,6 +582,8 @@ if free_gb < safe_required_gb:
     tips = []
     if INCLUDE_LOCAL_REWRITER:
         tips.append('取消 INCLUDE_LOCAL_REWRITER (-7 GB)')
+    if INSTALL_H3_CONTROLNET:
+        tips.append('取消 INSTALL_H3_CONTROLNET (-7 GB)')
     if INSTALL_PH3_IMAGE:
         tips.append('取消 INSTALL_PH3_IMAGE (-10 GB)')
     if RESOLVED_H3_BACKEND == 'tela' and RESOLVED_PLATO_KEY != '4b':
@@ -665,6 +673,7 @@ from comfy_modular.tela_client import (
     PLATO_KEY_PRESETS,
     TELA_DIT_SPECS,
     TELA_FULL_TEXT_ENCODER_32B,
+    TELA_FUN_CONTROLNET_SPEC,
     TELA_SHARED_H3_FILES,
 )
 
@@ -707,6 +716,14 @@ else:
             (ASSETS, 'semantic_bridge/t8_compat/BUNNY_H3_ActionLogic_Bridge_V1_T8_Compat.safetensors', 'semantic_bridge/t8_compat', 'model'),
             (ASSETS, 'latent_upscale_models/minimax_h3_latent_upscaler_3d_fp16_V2.safetensors', 'latent_upscale_models', 'model'),
         ]
+
+if INSTALL_H3_CONTROLNET:
+    FILES.append((
+        TELA_FUN_CONTROLNET_SPEC['repo_id'],
+        TELA_FUN_CONTROLNET_SPEC['hf_path'],
+        TELA_FUN_CONTROLNET_SPEC['subfolder'],
+        'model',
+    ))
 
 if INCLUDE_LOCAL_REWRITER:
     FILES.append(('dseditor/minimax-h3-studio-assets', 'text_encoders/minimax_h3_rewriter_ref2va_qwen3.5_9b_w4a8.safetensors', 'text_encoders', 'model'))
@@ -755,13 +772,17 @@ if SYNC_PERSONA_LORAS:
 
 if RESOLVED_H3_BACKEND == 'comfyui':
     from comfy_modular.adapters.minimax_h3 import check_h3_profile_files
-    missing = check_h3_profile_files(COMFY / 'models', RESOLVED_H3_PROFILE)
+    missing = check_h3_profile_files(
+        COMFY / 'models',
+        RESOLVED_H3_PROFILE,
+        include_controlnet=INSTALL_H3_CONTROLNET,
+    )
     if missing:
         print('⚠️ 下列檔案缺失：', missing)
     else:
         print(f'✅ ComfyUI H3 所有模型檢查齊全（耗時 {(time.time() - t0) / 60:.1f} 分鐘）')
 else:
-    print(f'✅ Tela H3 模型就緒（quant={RESOLVED_TELA_QUANT}｜plato_key={RESOLVED_PLATO_KEY}｜耗時 {(time.time() - t0) / 60:.1f} 分鐘）')
+    print(f'✅ Tela H3 模型就緒（quant={RESOLVED_TELA_QUANT}｜plato_key={RESOLVED_PLATO_KEY}｜controlnet={INSTALL_H3_CONTROLNET}｜耗時 {(time.time() - t0) / 60:.1f} 分鐘）')
 """
         ),
         _code(
@@ -831,10 +852,15 @@ print(f"🚀 跨模態無頭 ComfyUI 已啟動（{GPU_TIER['label']}｜H3 後端
 """
         ),
         _code(
-            """#@title ④ 跨模態流水線：Krea 2 定妝照 → MiniMax H3 說話短片（自動路由 Tela/ComfyUI ＋ 防燒點數自動斷線）
+            """#@title ④ 跨模態流水線：Krea 2 定妝照 → MiniMax H3 說話短片（支援白模/灰模參考 ＋ 防燒點數自動斷線）
 PORTRAIT_PROMPT = "k2char, single woman in beige trench coat at an outdoor Parisian cafe during golden hour, medium close-up portrait, 35mm film"  #@param {type:"string"}
 VIDEO_PROMPT = "subject_definitions:\\n<Subject 1> is the young woman in <Picture 1>, wearing a beige trench coat.\\nsummary:\\n[reference generation] <Subject 1> smiles warmly at the camera and speaks gently in Chinese.\\ndetailed_description:\\nSingle medium close-up shot with subtle push-in. <Subject 1> speaks clearly in Chinese: <d>[Chinese] (S1) 嗨，今天天氣真好，我們一起喝杯咖啡吧！</d>\\noverall_soundscape:\\nGentle outdoor cafe ambience.\\nnon_diegetic_music:\\nSoft acoustic guitar background."  #@param {type:"string"}
 SECONDS = 8  #@param {type:"slider", min:5, max:15, step:1}
+#@markdown ### 🧊 選配：3D 白模／灰模／深度參考影片（填 Drive 或本機 .mp4 路徑；留空則純定妝照生片）
+CLAY_VIDEO_PATH = ""  #@param {type:"string"}
+CLAY_CONTROL_MODE = "off"  #@param ["off", "ref_video", "controlnet_direct", "controlnet_canny"]
+CONTROLNET_STRENGTH = 1.0  #@param {type:"slider", min:0.1, max:1.5, step:0.05}
+CONTROLNET_END_PERCENT = 0.8  #@param {type:"slider", min:0.3, max:1.0, step:0.05}
 #@markdown ### 畫質與步數（選 `auto` 會自動依 L4=480p / A100 40G=720p / A100 80G & H100=1080p）
 VIDEO_QUALITY = "auto"  #@param ["auto", "480p (0.4MP)", "720p (0.9MP)", "1080p (1.5MP)", "custom"]
 CUSTOM_MP = 0.9  #@param {type:"number"}
@@ -857,6 +883,7 @@ if str(STUDIO) not in sys.path:
 from comfy_modular import (
     ComfyClient,
     PLATO_KEY_PRESETS,
+    TELA_FUN_CONTROLNET_SPEC,
     create_default_compiler,
     detect_gpu_tier,
     resolve_tela_size_from_mp,
@@ -875,7 +902,10 @@ video_mp, use_fast_mode = resolve_video_quality(
 )
 # 切到 Tela 後端時，階段 1 完成必釋放 ComfyUI VRAM 避免兩套引擎互搶顯存
 free_between = True if RESOLVED_H3_BACKEND == 'tela' else bool(tier['free_between_stages'])
-print(f"🎯 GPU 分級：{tier['label']} | H3 後端：{RESOLVED_H3_BACKEND} | 解析度：{video_mp} MP | 階段釋放顯存={free_between}")
+clay_video_file = Path(CLAY_VIDEO_PATH.strip()) if CLAY_VIDEO_PATH.strip() else None
+if CLAY_CONTROL_MODE != 'off' and (clay_video_file is None or not clay_video_file.is_file()):
+    raise FileNotFoundError(f'已選擇 CLAY_CONTROL_MODE={CLAY_CONTROL_MODE}，但找不到白模影片：{CLAY_VIDEO_PATH!r}')
+print(f"🎯 GPU 分級：{tier['label']} | H3 後端：{RESOLVED_H3_BACKEND} | 解析度：{video_mp} MP | 白模模式：{CLAY_CONTROL_MODE} | 階段釋放顯存={free_between}")
 
 COMFY = Path('/content/ComfyUI')
 compiler = create_default_compiler()
@@ -902,7 +932,7 @@ try:
     display(_IPyImage(filename=str(portrait_file), width=480))
 
     resolved_prompt = VIDEO_PROMPT.replace('\\\\n', '\\n')
-    if RESOLVED_H3_BACKEND == 'tela':
+    if RESOLVED_H3_BACKEND == 'tela' and CLAY_CONTROL_MODE != 'controlnet_canny':
         tela_size = resolve_tela_size_from_mp(video_mp, '16:9')
         tela_steps = 6 if use_fast_mode else 8
         pk_file = ''
@@ -912,6 +942,9 @@ try:
             pk_file = pk['key_filename']
             te_file = pk['encoder_filename']
         out_mp4 = DATA / 'stage2_videos' / f'tela_h3_{int(time.time())}.mp4'
+        tela_ref_videos = [clay_video_file] if (clay_video_file and CLAY_CONTROL_MODE == 'ref_video') else []
+        tela_cn = TELA_FUN_CONTROLNET_SPEC['filename'] if (clay_video_file and CLAY_CONTROL_MODE == 'controlnet_direct') else ''
+        tela_cn_vid = clay_video_file if tela_cn else ''
         print(f'⚡ 階段 2/2：Tela 裸機引擎 ({RESOLVED_TELA_QUANT}, plato={RESOLVED_PLATO_KEY}, {tela_size}, {tela_steps} steps) 生成 {SECONDS} 秒影音短片...')
         t0 = time.time()
         rendered = run_tela_render_cli(
@@ -919,6 +952,7 @@ try:
             out_path=out_mp4,
             tela_bin=TELA_BIN,
             ref_images=[portrait_file],
+            ref_videos=tela_ref_videos,
             seconds=float(SECONDS),
             size=tela_size,
             quant=RESOLVED_TELA_QUANT,
@@ -927,6 +961,10 @@ try:
             plato_key=pk_file,
             text_encoder=te_file,
             upscaler=TELA_UPSCALER,
+            controlnet=tela_cn,
+            control_video=tela_cn_vid,
+            control_strength=float(CONTROLNET_STRENGTH),
+            control_end=float(CONTROLNET_END_PERCENT),
             models_dir=str(COMFY / 'models'),
             env_extra={'COMFYUI_MODELS': str(COMFY / 'models')},
         )
@@ -934,6 +972,22 @@ try:
         display(_IPyVideo(filename=str(rendered), embed=True, width=512))
     else:
         uploaded_ref = client.upload_image(portrait_file)
+        h3_inputs = {'images': [{'comfy_name': uploaded_ref, 'role': 'ref'}]}
+        h3_modules = {}
+        if clay_video_file and CLAY_CONTROL_MODE != 'off':
+            uploaded_vid = client.upload_video(clay_video_file)
+            if CLAY_CONTROL_MODE == 'ref_video':
+                h3_inputs['videos'] = [{'comfy_name': uploaded_vid, 'role': 'ref', 'use_audio': False}]
+            else:
+                h3_modules['h3_fun_controlnet'] = {
+                    'enabled': True,
+                    'patch_name': TELA_FUN_CONTROLNET_SPEC['filename'],
+                    'control_video': uploaded_vid,
+                    'preprocess': 'canny' if CLAY_CONTROL_MODE == 'controlnet_canny' else 'none',
+                    'strength': float(CONTROLNET_STRENGTH),
+                    'start_percent': 0.0,
+                    'end_percent': float(CONTROLNET_END_PERCENT),
+                }
         h3_compiled = compiler.compile({
             'adapter': 'minimax_h3',
             'task': 'ref2va',
@@ -942,10 +996,11 @@ try:
             'duration_seconds': float(SECONDS),
             'h3': {'acceleration_profile': RESOLVED_H3_PROFILE, 'intensity': ACTION_INTENSITY},
             'sampler': {'seed': int(SEED), 'fast_mode': use_fast_mode},
-            'inputs': {'images': [{'comfy_name': uploaded_ref, 'role': 'ref'}]},
+            'inputs': h3_inputs,
+            'modules': h3_modules,
             'output': {'filename_prefix': 'Krea2_H3/video'},
         })
-        print(f'🎬 階段 2/2：ComfyUI MiniMax H3 ({RESOLVED_H3_PROFILE}, {video_mp}MP) 生成 {SECONDS} 秒影音短片...')
+        print(f'🎬 階段 2/2：ComfyUI MiniMax H3 ({RESOLVED_H3_PROFILE}, {video_mp}MP, clay={CLAY_CONTROL_MODE}) 生成 {SECONDS} 秒影音短片...')
         vid_res = client.run_compiled(h3_compiled, out_dir=DATA / 'stage2_videos', on_progress=_progress, free_after=free_between)
         for p in vid_res.downloaded_paths:
             print('✅ 成品影片：', p)
@@ -991,6 +1046,7 @@ studio_backend = StudioBackend(
     comfy_url='http://127.0.0.1:8188',
     data_dir=DATA,
     loras_dir=COMFY / 'models' / 'loras',
+    model_patches_dir=COMFY / 'models' / 'model_patches',
     gpu_lock=SHARED_GPU_LOCK,
     enable_ws=True,
 )
