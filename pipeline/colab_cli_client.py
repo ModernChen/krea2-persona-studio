@@ -54,11 +54,41 @@ CHUNK_SIZE_BYTES = 16 * 1024 * 1024       # 16 MiB
 LORA_CACHE_DIR = "/tmp/krea2_lora_cache"
 OAUTH_STATE_PATH = os.path.expanduser("~/.config/colab-cli/oauth_pending.json")
 LEGACY_TOKEN_PATH = os.path.expanduser("~/.config/colab-cli/token.json")
+PUBLIC_API_PROJECT_PATH = os.path.expanduser("~/.config/colab-cli/public_api_project")
 WATCHDOG_STATE_DIR = os.path.expanduser("~/.config/krea2-colab")
 
 _RESULT_PREFIX = "__KREA2_RESULT__:"
 _BOOTSTRAP_PREFIX = "__KREA2_BOOTSTRAP__:"
 _PROBE_PREFIX = "__KREA2_PROBE__:"
+
+
+def resolve_colab_gcp_project(explicit: Optional[str] = None) -> str:
+    """Resolve optional Google Cloud quota project ID for Colab Public API (`/v1beta/runtimes`)."""
+    for val in (explicit, os.environ.get("COLAB_GCP_PROJECT")):
+        cleaned = (val or "").strip()
+        if cleaned:
+            return cleaned
+    if os.path.isfile(PUBLIC_API_PROJECT_PATH):
+        try:
+            with open(PUBLIC_API_PROJECT_PATH, "r", encoding="utf-8") as f:
+                saved = f.read().strip()
+            if saved:
+                return saved
+        except OSError:
+            pass
+    return ""
+
+
+def save_colab_gcp_project(project_id: str) -> str:
+    """Persist verified Google Cloud quota project ID (mode 0600) for zero-browser L4/G4/A100 Public API runs."""
+    cleaned = (project_id or "").strip()
+    if not cleaned:
+        raise ValueError("project_id 不可為空。")
+    os.makedirs(os.path.dirname(PUBLIC_API_PROJECT_PATH), exist_ok=True)
+    with open(PUBLIC_API_PROJECT_PATH, "w", encoding="utf-8") as f:
+        f.write(cleaned + "\n")
+    os.chmod(PUBLIC_API_PROJECT_PATH, 0o600)
+    return cleaned
 
 
 def ensure_colab_token_from_env() -> bool:
@@ -931,18 +961,266 @@ def cmd_attach(
     return {"status": "attached", **adopted}
 
 
+def assign_via_public_api(
+    session: str = DEFAULT_SESSION,
+    *,
+    gpu: Optional[str] = "L4",
+    high_mem: bool = False,
+    gcp_project: str = "",
+    wait_timeout_sec: int = 240,
+) -> Dict[str, Any]:
+    """Allocate a Colab runtime via async Public API (`POST /v1beta/runtimes` + `:wait`), bypassing 30s HTTP 503.
+
+    Once the runtime is provisioned (~32-40s on L4/G4/A100), matches its proxy URL in
+    `_list_assignments_tunnel()` and registers the tunnel `endpoint` in `colab-cli`'s local
+    `SessionState` store so `colab exec`, `upload`, `download`, `sessions`, and `stop` work unchanged.
+    Guarantees `DELETE /v1beta/runtimes/<id>?allowMissing=true` on any error to prevent orphan billing.
+    """
+    project_id = resolve_colab_gcp_project(gcp_project)
+    if not project_id:
+        raise ValueError("未設定 Colab Public API 所屬的 Google Cloud Project ID（COLAB_GCP_PROJECT）。")
+
+    norm_gpu = normalize_gpu(gpu)
+    py_bin = find_colab_python()
+    script = f"""
+import datetime, json, sys, time, uuid
+from colab_cli.common import state
+from colab_cli.state import SessionState
+
+PROJECT_ID = {project_id!r}
+SESSION_NAME = {session!r}
+WANTED_GPU = {(norm_gpu or '')!r}
+HIGH_MEM = {bool(high_mem)!r}
+WAIT_TIMEOUT = {int(wait_timeout_sec)!r}
+
+BASE_V1BETA = "https://colaboratory.googleapis.com/v1beta"
+BASE_V1 = "https://colaboratory.googleapis.com/v1"
+HEADERS = {{
+    "Accept": "application/json",
+    "X-Colab-Client-Agent": "colab-cli",
+    "x-goog-user-project": PROJECT_ID,
+}}
+
+
+def api_call(method, url, timeout=65, **kwargs):
+    r = state.client.session.request(method, url, headers=HEADERS, timeout=timeout, **kwargs)
+    try:
+        body = r.json()
+    except ValueError:
+        body = {{}}
+    if not r.ok:
+        err = body.get("error", {{}}) if isinstance(body, dict) else {{}}
+        reasons = [
+            d.get("reason")
+            for d in (err.get("details") or [])
+            if isinstance(d, dict) and d.get("reason")
+        ]
+        tag = ",".join(reasons) if reasons else str(err.get("status") or "")
+        msg = str(err.get("message") or r.text or r.reason)[:500]
+        raise RuntimeError(f"PUBLIC_API_HTTP_{{r.status_code}} [{{tag}}]: {{msg}}")
+    return body
+
+
+def safe_delete(rid):
+    try:
+        api_call("DELETE", f"{{BASE_V1BETA}}/runtimes/{{rid}}", params={{"allowMissing": "true"}}, timeout=30)
+        return True
+    except Exception:
+        return False
+
+
+specs_resp = api_call("GET", f"{{BASE_V1BETA}}/runtimespecs")
+all_specs = specs_resp.get("runtimeSpecs") or []
+eligible = []
+for item in all_specs:
+    if not item.get("eligible"):
+        continue
+    key = item.get("key") or {{}}
+    if WANTED_GPU:
+        if key.get("variant") == "VARIANT_GPU" and str(key.get("accelerator") or "").upper() == WANTED_GPU:
+            eligible.append(key)
+    else:
+        if key.get("variant") in ("VARIANT_CPU", "VARIANT_DEFAULT", "VARIANT_UNSPECIFIED"):
+            eligible.append(key)
+
+if all_specs and not eligible:
+    target_label = WANTED_GPU or "CPU"
+    raise RuntimeError(f"PUBLIC_API_INELIGIBLE: 此帳號目前無法透過 Colab Public API 申請 {{target_label}}（不在 eligible runtimeSpecs 清單內）。")
+
+if eligible:
+    preferred_shape = "SHAPE_HIGHMEM" if HIGH_MEM else "SHAPE_STANDARD"
+    chosen_key = sorted(eligible, key=lambda k: k.get("shape") != preferred_shape)[0]
+else:
+    chosen_key = {{
+        "variant": "VARIANT_GPU" if WANTED_GPU else "VARIANT_CPU",
+        "accelerator": WANTED_GPU if WANTED_GPU else "NONE",
+        "shape": "SHAPE_HIGHMEM" if (HIGH_MEM and WANTED_GPU != "L4") else "SHAPE_STANDARD",
+    }}
+
+rid = "krea2-" + uuid.uuid4().hex[:12]
+t0 = time.time()
+try:
+    op = api_call(
+        "POST",
+        f"{{BASE_V1BETA}}/runtimes",
+        params={{"runtimeId": rid, "requestId": str(uuid.uuid4())}},
+        json={{"runtimeSpec": chosen_key}},
+    )
+    while not op.get("done"):
+        if time.time() - t0 > WAIT_TIMEOUT:
+            raise RuntimeError(f"PUBLIC_API_TIMEOUT: 等待 Colab 配置 {{WANTED_GPU or 'CPU'}} 超過 {{WAIT_TIMEOUT}} 秒。")
+        op_name = str(op.get("name") or "").lstrip("/")
+        t_poll = time.time()
+        try:
+            op = api_call("GET", f"{{BASE_V1BETA}}/{{op_name}}:wait", params={{"timeout": "30s"}}, timeout=45)
+        except RuntimeError as poll_err:
+            if "PUBLIC_API_HTTP_404" in str(poll_err):
+                op = api_call("GET", f"{{BASE_V1}}/{{op_name}}:wait", params={{"timeout": "30s"}}, timeout=45)
+            else:
+                raise
+        if not op.get("done") and (time.time() - t_poll) < 3.0:
+            time.sleep(3.0)
+
+    if op.get("error"):
+        err = op["error"]
+        reasons = [
+            d.get("reason")
+            for d in (err.get("details") or [])
+            if isinstance(d, dict) and d.get("reason")
+        ]
+        reason_str = ",".join(reasons) or f"code={{err.get('code')}}"
+        msg = str(err.get("message") or "Runtime allocation failed")[:400]
+        raise RuntimeError(f"PUBLIC_API_OP_ERROR [{{reason_str}}]: {{msg}}")
+
+    rt = api_call("GET", f"{{BASE_V1BETA}}/runtimes/{{rid}}", timeout=30)
+    conn = rt.get("connectionInfo") or {{}}
+    target_url = str(conn.get("url") or "").rstrip("/")
+    if not target_url:
+        raise RuntimeError("PUBLIC_API_NO_URL: runtime 已建立但缺少 connectionInfo.url。")
+
+    matched = None
+    for _ in range(10):
+        for a in state.client._list_assignments_tunnel():
+            p = a.runtime_proxy_info
+            if p and str(p.url or "").rstrip("/") == target_url:
+                matched = a
+                break
+        if matched is not None:
+            break
+        time.sleep(3.0)
+
+    if matched is not None:
+        p = matched.runtime_proxy_info
+        shape_name = getattr(matched.machine_shape, "name", str(matched.machine_shape))
+        variant_name = getattr(matched.variant, "name", str(matched.variant))
+        acc_name = getattr(matched.accelerator, "value", str(matched.accelerator))
+        sess_state = SessionState(
+            name=SESSION_NAME,
+            token=p.token,
+            url=p.url,
+            endpoint=matched.endpoint,
+            token_expires_at=p.expires_at(),
+            variant=variant_name,
+            accelerator=acc_name,
+            machine_shape=shape_name,
+        )
+        endpoint_out = matched.endpoint
+    elif conn.get("endpoint"):
+        exp_dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=3600)
+        if conn.get("expireTime"):
+            try:
+                exp_dt = datetime.datetime.fromisoformat(str(conn["expireTime"]).replace("Z", "+00:00"))
+            except Exception:
+                pass
+        acc_name = WANTED_GPU or "NONE"
+        variant_name = "GPU" if WANTED_GPU else "DEFAULT"
+        shape_name = "HIGH_RAM" if chosen_key.get("shape") == "SHAPE_HIGHMEM" else "STANDARD"
+        endpoint_out = str(conn["endpoint"])
+        sess_state = SessionState(
+            name=SESSION_NAME,
+            token=str(conn.get("token") or ""),
+            url=str(conn["url"]),
+            endpoint=endpoint_out,
+            token_expires_at=exp_dt,
+            variant=variant_name,
+            accelerator=acc_name,
+            machine_shape=shape_name,
+        )
+    else:
+        raise RuntimeError("PUBLIC_API_TUNNEL_SYNC_FAILED: 已取得 Public API runtime，但無法同步至 tunnel endpoint。")
+
+    state.store.add(sess_state)
+    print("__PUB_ASSIGN__:" + json.dumps({{
+        "session": SESSION_NAME,
+        "created": True,
+        "via": "public_api",
+        "gcp_project": PROJECT_ID,
+        "runtime_id": rid,
+        "endpoint": endpoint_out,
+        "gpu": acc_name,
+        "machine_shape": shape_name,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }}))
+except BaseException:
+    safe_delete(rid)
+    raise
+"""
+    ensure_colab_token_from_env()
+    proc = subprocess.run(
+        [py_bin, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=wait_timeout_sec + 90,
+    )
+    if proc.returncode != 0:
+        detail = _strip_keyring_warnings((proc.stderr or "") + "\n" + (proc.stdout or ""))
+        raise RuntimeError(f"Colab Public API 配置 {norm_gpu or 'CPU'} 失敗：{detail[-1200:]}")
+    for line in reversed(proc.stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("__PUB_ASSIGN__:"):
+            return json.loads(s[len("__PUB_ASSIGN__:"):].strip())
+    raise RuntimeError(f"無法解析 Colab Public API 配置輸出：{(proc.stdout or '')[-800:]}")
+
+
 def ensure_session(
     session: str = DEFAULT_SESSION,
     *,
     gpu: Optional[str] = "L4",
     high_mem: bool = False,
     reconcile_delays: Tuple[int, ...] = (5, 8, 10, 12),
+    gcp_project: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Reuse an active session or provision a new Colab runtime with Issue #398 503 reconciliation."""
+    """Reuse an active session or provision a new Colab runtime (Public API async bypass + Issue #398 reconciliation)."""
     cancel_idle_watchdog(session)
     norm_gpu = normalize_gpu(gpu)
     if is_session_active(session):
         return {"session": session, "created": False, "gpu": norm_gpu or "EXISTING"}
+
+    # Bypass upstream Issue #398 (30s HTTP 503 on `/tun/m/assign` for paid/high-mem GPUs) via
+    # official async Colab Public API (`/v1beta/runtimes` + `operations:wait`) whenever a GCP
+    # quota project with `colaboratory.googleapis.com` enabled is configured.
+    eff_project = resolve_colab_gcp_project(gcp_project)
+    if eff_project and (norm_gpu in ("L4", "G4", "A100", "H100") or high_mem):
+        try:
+            return assign_via_public_api(
+                session=session,
+                gpu=norm_gpu,
+                high_mem=high_mem,
+                gcp_project=eff_project,
+            )
+        except RuntimeError as pub_exc:
+            pub_msg = str(pub_exc)
+            # Only fall back to legacy `/tun/m/assign` if the quota project lacks API enablement/auth;
+            # on real capacity errors (`NO_RUNTIMES`, `TooManyAssignments`, `INELIGIBLE`), surface immediately.
+            if any(tok in pub_msg for tok in ("SERVICE_DISABLED", "PUBLIC_API_HTTP_403", "PUBLIC_API_HTTP_401")):
+                print(
+                    f"⚠️ Colab Public API 尚未啟用或無權限（project={eff_project}），回退至舊版 tunnel assign...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                raise
 
     known_endpoints = _list_server_endpoints()
     cmd = ["new", "-s", session]
@@ -1001,6 +1279,7 @@ def sync_hf_token_to_colab(
     hf_token: str = "",
     *,
     storage: Optional[DriveStorage] = None,
+    remote_chmod: bool = True,
 ) -> bool:
     """Securely upload HF_TOKEN into `/content/.hf_token` without logging it in CLI history."""
     token = resolve_hf_token(hf_token, storage=storage)
@@ -1012,12 +1291,13 @@ def sync_hf_token_to_colab(
     try:
         os.chmod(tmp_path, 0o600)
         run_colab(["upload", "-s", session, tmp_path, "/content/.hf_token"], check=True, timeout=60)
-        colab_exec_python(
-            session,
-            "import os; os.chmod('/content/.hf_token', 0o600)",
-            timeout=30,
-            wall_timeout=45,
-        )
+        if remote_chmod:
+            colab_exec_python(
+                session,
+                "import os; os.chmod('/content/.hf_token', 0o600)",
+                timeout=60,
+                wall_timeout=90,
+            )
         return True
     finally:
         if os.path.exists(tmp_path):
@@ -1035,7 +1315,7 @@ def bootstrap_colab_env(
 ) -> Dict[str, Any]:
     """Idempotently sync krea2-persona-studio, install inference deps, and log into Hugging Face."""
     branch = (repo_branch or os.environ.get("KREA2_REPO_BRANCH") or "main").strip()
-    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage)
+    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage, remote_chmod=False)
     code = f"""
 import importlib.util, json, os, subprocess, sys
 
@@ -1200,6 +1480,7 @@ def cmd_status(
         "session": session,
         "colab_installed": False,
         "authenticated": False,
+        "public_api_project": resolve_colab_gcp_project() or None,
         "drive_storage": storage.describe(),
     }
     try:
@@ -1648,23 +1929,30 @@ def bootstrap_tela_env(
 ) -> Dict[str, Any]:
     """Install single-binary sfumato-ai/tela + H3/Plato Key weights on Colab L4/G4 (zero ComfyUI)."""
     branch = (repo_branch or os.environ.get("KREA2_REPO_BRANCH") or "main").strip()
-    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage)
+    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage, remote_chmod=False)
     code = f"""
 import importlib.util, json, os, shutil, subprocess, sys
 from pathlib import Path
 
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+hf_auth = False
 if os.path.isfile("/content/.hf_token"):
+    os.chmod("/content/.hf_token", 0o600)
     tok = open("/content/.hf_token", "r", encoding="utf-8").read().strip()
     if tok:
         os.environ["HF_TOKEN"] = tok
         os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+        hf_auth = True
+if not hf_auth:
+    os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 
 repo_dir = "/content/krea2-persona-studio"
+repo_branch = {branch!r}
 if os.path.isdir(os.path.join(repo_dir, ".git")):
-    subprocess.run(["git", "-C", repo_dir, "pull", "--ff-only"], check=False)
+    subprocess.run(["git", "-C", repo_dir, "fetch", "--depth=1", "origin", repo_branch], check=False)
+    subprocess.run(["git", "-C", repo_dir, "checkout", "-B", repo_branch, f"origin/{{repo_branch}}"], check=False)
 else:
-    subprocess.run(["git", "clone", "--depth=1", "--branch", {branch!r}, {repo_url!r}, repo_dir], check=True)
+    subprocess.run(["git", "clone", "--depth=1", "--branch", repo_branch, {repo_url!r}, repo_dir], check=True)
 if repo_dir not in sys.path:
     sys.path.insert(0, repo_dir)
 
@@ -1690,6 +1978,7 @@ resolved_plato = {plato_key!r} if {plato_key!r} in PLATO_KEY_PRESETS else "off"
 
 tela_bin = str(Path.home() / ".local" / "bin" / "tela")
 if not Path(tela_bin).is_file() and not shutil.which("tela"):
+    print("⬇️ Installing sfumato-ai/tela binary...", flush=True)
     env_inst = os.environ.copy()
     env_inst["TELA_VERSION"] = {tela_version!r}
     subprocess.run(
@@ -1700,8 +1989,8 @@ if not Path(tela_bin).is_file() and not shutil.which("tela"):
 if shutil.which("tela"):
     tela_bin = shutil.which("tela") or tela_bin
 
-if importlib.util.find_spec("huggingface_hub") is None or importlib.util.find_spec("hf_transfer") is None:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_transfer"], check=True)
+if importlib.util.find_spec("huggingface_hub") is None:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub"], check=True)
 
 from huggingface_hub import hf_hub_download
 
@@ -1724,10 +2013,11 @@ else:
         "model",
     ))
 
-for r_id, h_path, sub, r_type in files:
+for idx, (r_id, h_path, sub, r_type) in enumerate(files, 1):
     target = models_root / sub / Path(h_path).name
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.is_file():
+        print(f"⬇️ [{{idx}}/{{len(files)}}] Downloading {{r_id}}/{{h_path}}...", flush=True)
         got = Path(hf_hub_download(repo_id=r_id, filename=h_path, repo_type=r_type, local_dir=str(hf_tmp)))
         shutil.move(str(got), str(target))
         shutil.rmtree(hf_tmp, ignore_errors=True)
@@ -1736,7 +2026,7 @@ os.environ["TELA_MODELS"] = str(models_root)
 doc_proc = subprocess.run([tela_bin, "doctor", "--json", "--models", str(models_root)], capture_output=True, text=True, check=False)
 doctor = parse_tela_doctor_json(doc_proc.stdout)
 
-print({_BOOT_PREFIX!r} + json.dumps({{
+print({_BOOTSTRAP_PREFIX!r} + json.dumps({{
     "ready": True,
     "engine": "tela",
     "tela_bin": tela_bin,
@@ -1751,8 +2041,8 @@ print({_BOOT_PREFIX!r} + json.dumps({{
     "doctor": doctor,
 }}))
 """
-    stdout = colab_exec_python(session, code, timeout=0)
-    return _extract_marked_json(stdout, _BOOT_PREFIX)
+    stdout = colab_exec_python(session, code, timeout=1200)
+    return _extract_marked_json(stdout, _BOOTSTRAP_PREFIX)
 
 
 def cmd_tela_video(
@@ -1827,6 +2117,7 @@ if {resolved_plato!r} in PLATO_KEY_PRESETS:
     pk_file = pk["key_filename"]
     te_file = pk["encoder_filename"]
 
+Path({remote_out!r}).parent.mkdir(parents=True, exist_ok=True)
 t0 = time.time()
 out_path = run_tela_render_cli(
     prompt={prompt!r},
@@ -1853,7 +2144,7 @@ print({_RESULT_PREFIX!r} + json.dumps({{
     "elapsed_sec": elapsed,
 }}, ensure_ascii=False))
 """
-        stdout = colab_exec_python(session, render_code, timeout=0)
+        stdout = colab_exec_python(session, render_code, timeout=1800)
         res = _extract_marked_json(stdout, _RESULT_PREFIX)
 
         if effective_local_dir:
@@ -2034,6 +2325,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="rclone remote name when using rclone backend (default: env KREA2_RCLONE_REMOTE or gdrive)",
     )
+    parser.add_argument(
+        "--gcp-project",
+        default="",
+        help="Google Cloud project ID with colaboratory.googleapis.com enabled to bypass Issue #398 30s 503 (or env COLAB_GCP_PROJECT)",
+    )
+    parser.add_argument(
+        "--save-gcp-project",
+        action="store_true",
+        help="Persist --gcp-project to ~/.config/colab-cli/public_api_project (mode 0600)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_st = sub.add_parser("status", help="Show Colab auth, CU balance, active sessions, and Drive LoRAs")
@@ -2137,6 +2438,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_wd.add_argument("--expected-ts", type=float, required=True)
 
     args = parser.parse_args(argv)
+    if (args.gcp_project or "").strip():
+        os.environ["COLAB_GCP_PROJECT"] = args.gcp_project.strip()
+        if args.save_gcp_project:
+            save_colab_gcp_project(args.gcp_project.strip())
 
     if args.command == "status":
         out = cmd_status(

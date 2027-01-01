@@ -194,6 +194,8 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
 
     def test_ensure_session_allocates_new_gpu(self) -> None:
         with patch.object(mod, "is_session_active", return_value=False), patch.object(
+            mod, "resolve_colab_gcp_project", return_value=""
+        ), patch.object(
             mod, "_list_server_endpoints", return_value=[]
         ), patch.object(
             mod, "run_colab", return_value=_completed("[colab] Session READY.")
@@ -209,6 +211,8 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
 
     def test_ensure_session_reconciles_delayed_l4_after_503(self) -> None:
         with patch.object(mod, "is_session_active", return_value=False), patch.object(
+            mod, "resolve_colab_gcp_project", return_value=""
+        ), patch.object(
             mod, "_list_server_endpoints", return_value=["old-ep"]
         ), patch.object(
             mod, "run_colab", side_effect=RuntimeError("Backend returned HTTP 503 while allocating L4")
@@ -262,6 +266,8 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
             return _completed()
 
         with patch.object(mod, "is_session_active", return_value=False), patch.object(
+            mod, "resolve_colab_gcp_project", return_value=""
+        ), patch.object(
             mod, "_list_server_endpoints", return_value=["gpu-web-keep1"]
         ), patch.object(mod, "adopt_untracked_assignment", return_value=None), patch.object(
             mod, "run_colab", side_effect=fake_run_colab
@@ -629,6 +635,75 @@ class TestColabCliClientTransfersAndLifecycle(unittest.TestCase):
                 quantization_config="FAKE_NF4_CFG",
             )
             self.assertEqual(fake_pipe.vae.actions, ["to:cuda", "tiling"])
+
+    def test_public_api_project_save_and_ensure_session_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj_file = os.path.join(td, "public_api_project")
+            with patch.object(mod, "PUBLIC_API_PROJECT_PATH", proj_file), patch.dict(
+                os.environ, {"COLAB_GCP_PROJECT": ""}, clear=False
+            ):
+                self.assertEqual(mod.resolve_colab_gcp_project(), "")
+                mod.save_colab_gcp_project("my-colab-proj-123")
+                self.assertEqual(mod.resolve_colab_gcp_project(), "my-colab-proj-123")
+
+                # 1. Paid L4 GPU uses Public API directly when project is configured (skips 30s 503 tunnel)
+                with patch.object(mod, "is_session_active", return_value=False), patch.object(
+                    mod,
+                    "assign_via_public_api",
+                    return_value={
+                        "session": "krea2",
+                        "created": True,
+                        "via": "public_api",
+                        "gpu": "L4",
+                        "endpoint": "gpu-l4-pub1",
+                    },
+                ) as mock_pub, patch.object(mod, "run_colab") as mock_run:
+                    res = mod.ensure_session("krea2", gpu="L4")
+                    self.assertEqual(res["via"], "public_api")
+                    self.assertEqual(res["endpoint"], "gpu-l4-pub1")
+                    mock_pub.assert_called_once_with(
+                        session="krea2",
+                        gpu="L4",
+                        high_mem=False,
+                        gcp_project="my-colab-proj-123",
+                    )
+                    mock_run.assert_not_called()
+
+                # 2. Standard T4 (fast-boot <5s) still uses lightweight tunnel `colab new`
+                with patch.object(mod, "is_session_active", return_value=False), patch.object(
+                    mod, "_list_server_endpoints", return_value=[]
+                ), patch.object(mod, "assign_via_public_api") as mock_pub, patch.object(
+                    mod, "run_colab", return_value=_completed("[colab] Session READY.")
+                ) as mock_run:
+                    res_t4 = mod.ensure_session("krea2", gpu="T4", high_mem=False)
+                    self.assertEqual(res_t4["gpu"], "T4")
+                    mock_pub.assert_not_called()
+                    mock_run.assert_called_once()
+
+                # 3. SERVICE_DISABLED on Public API gracefully falls back to tunnel assign
+                with patch.object(mod, "is_session_active", return_value=False), patch.object(
+                    mod, "_list_server_endpoints", return_value=[]
+                ), patch.object(
+                    mod,
+                    "assign_via_public_api",
+                    side_effect=RuntimeError("PUBLIC_API_HTTP_403 [SERVICE_DISABLED]: not enabled"),
+                ), patch.object(
+                    mod, "run_colab", return_value=_completed("[colab] Session READY.")
+                ) as mock_run:
+                    res_fb = mod.ensure_session("krea2", gpu="G4")
+                    self.assertEqual(res_fb["gpu"], "G4")
+                    mock_run.assert_called_once()
+
+                # 4. Real NO_RUNTIMES capacity error surfaces immediately without wasting 30s on tunnel 503
+                with patch.object(mod, "is_session_active", return_value=False), patch.object(
+                    mod,
+                    "assign_via_public_api",
+                    side_effect=RuntimeError("PUBLIC_API_OP_ERROR [NO_RUNTIMES]: capacity exhausted"),
+                ), patch.object(mod, "run_colab") as mock_run:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        mod.ensure_session("krea2", gpu="L4")
+                    self.assertIn("NO_RUNTIMES", str(ctx.exception))
+                    mock_run.assert_not_called()
 
 
 if __name__ == "__main__":
