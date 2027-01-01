@@ -2026,7 +2026,7 @@ os.environ["TELA_MODELS"] = str(models_root)
 doc_proc = subprocess.run([tela_bin, "doctor", "--json", "--models", str(models_root)], capture_output=True, text=True, check=False)
 doctor = parse_tela_doctor_json(doc_proc.stdout)
 
-print({_BOOT_PREFIX!r} + json.dumps({{
+print({_BOOTSTRAP_PREFIX!r} + json.dumps({{
     "ready": True,
     "engine": "tela",
     "tela_bin": tela_bin,
@@ -2042,7 +2042,7 @@ print({_BOOT_PREFIX!r} + json.dumps({{
 }}))
 """
     stdout = colab_exec_python(session, code, timeout=1200)
-    return _extract_marked_json(stdout, _BOOT_PREFIX)
+    return _extract_marked_json(stdout, _BOOTSTRAP_PREFIX)
 
 
 def cmd_tela_video(
