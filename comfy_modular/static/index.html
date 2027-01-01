@@ -200,7 +200,7 @@
               <input id="h3-cn-end" type="number" value="0.8" step="0.05" min="0.1" max="1.0" />
             </label>
           </div>
-          <div class="muted">提示：右側上傳 3D 白模／灰模／深度 .mp4 並點選加入任務盤；不開 ControlNet 則走 H3 原生 Ref2VA 語意參考（&lt;Video 1&gt;），開啟則走 Fun ControlNet 1:1 像素／邊緣鎖定。</div>
+          <div class="muted">提示：右側上傳 3D 白模／灰模／深度 .mp4 並點選加入任務盤；不開 ControlNet 則走 H3 原生 Ref2VA 語意參考（&lt;Video 1&gt;），開啟則走 Fun ControlNet 1:1 像素／邊緣鎖定。H3 採 <code>17n+5</code> 幀數對齊（建議輸出 5s=124f / 8s=192f @ 24fps，避免尾幀偏差）。</div>
         </div>
 
         <h2>2. 角色 LoRA 與可插拔積木</h2>
@@ -245,8 +245,18 @@
   <script>
     let selectedAssets = [];
     let cachedAssets = [];
+    let autoPrependedVideoTag = false;
 
     const DEFAULT_H3_CN_PATCH = 'minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors';
+
+    function escapeHtml(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     function isVideoAsset(a) {
       if (!a) return false;
@@ -254,9 +264,25 @@
       return /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(a.name || a.file || '');
     }
 
+    function isH3ControlNetActive() {
+      return document.getElementById('adapter').value === 'minimax_h3' && document.getElementById('h3-cn-enabled').checked;
+    }
+
     function syncH3ClayUI() {
       const enabled = document.getElementById('h3-cn-enabled').checked;
       document.getElementById('h3-cn-fields').style.display = enabled ? 'grid' : 'none';
+      if (enabled && document.getElementById('adapter').value === 'minimax_h3') {
+        const p = document.getElementById('prompt');
+        const msg = document.getElementById('compile-msg');
+        if (autoPrependedVideoTag && p.value.startsWith('@影片1 ')) {
+          p.value = p.value.slice('@影片1 '.length);
+          autoPrependedVideoTag = false;
+          msg.textContent = 'ℹ️ 已開啟 Fun ControlNet：已自動移除前綴 @影片1，避免重複送入 Ref2VA。';
+        } else if (/@(影片|视频|Video)\s?\d+/i.test(p.value)) {
+          msg.textContent = 'ℹ️ 提示：提示詞仍含 @影片N 標記，將會同時送入 Ref2VA 與 Fun ControlNet；若僅需純結構鎖定請移除。';
+        }
+      }
+      renderTray();
     }
 
     function syncAdapterUI() {
@@ -266,12 +292,12 @@
       document.getElementById('h3-intensity-wrap').style.display = isH3 ? 'flex' : 'none';
       document.getElementById('h3-sec-wrap').style.display = isH3 ? 'flex' : 'none';
       document.getElementById('h3-clay-box').style.display = isH3 ? 'flex' : 'none';
-      syncH3ClayUI();
       const taskEl = document.getElementById('task');
       if (isH3) taskEl.value = 'ref2va';
       else if (a === 'ph3_image') taskEl.value = selectedAssets.length ? 'edit' : 't2i';
       else taskEl.value = 't2i';
       document.getElementById('steps').value = a === 'krea2_raw' ? 28 : (isH3 ? 6 : 8);
+      syncH3ClayUI();
     }
 
     function applyClayPreset() {
@@ -284,6 +310,7 @@
       const refLine = useCn
         ? 'Follow the exact 3D camera path, blocking, and silhouette of the structural control pass.'
         : 'Follow the exact 3D camera path, blocking, and character motion of @影片1, replacing the untextured grey/white 3D clay model completely with photorealistic materials and natural lighting.';
+      autoPrependedVideoTag = false;
       document.getElementById('prompt').value =
         'subject_definitions:\n' +
         '<Subject 1> is the person in @圖片1, with realistic skin texture, natural hair, and detailed real-world clothing.\n' +
@@ -348,25 +375,40 @@
     }
 
     async function refreshStatus() {
-      const r = await fetch('/api/status').then(x => x.json());
-      const pill = document.getElementById('status-pill');
-      pill.textContent = r.comfy_online ? `● ComfyUI 就緒｜${r.gpu}` : '○ ComfyUI 離線（仍可離線編譯匯出）';
-      pill.className = 'pill ' + (r.comfy_online ? 'ok' : 'err');
-      const sel = document.getElementById('lora-name');
-      const prev = sel.value;
-      sel.innerHTML = '<option value="">（不掛載）</option>' + (r.loras || []).map(l => `<option value="${l}">${l}</option>`).join('');
-      if (prev) sel.value = prev;
+      try {
+        const resp = await fetch('/api/status');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const r = await resp.json();
+        const pill = document.getElementById('status-pill');
+        pill.textContent = r.comfy_online ? `● ComfyUI 就緒｜${r.gpu}` : '○ ComfyUI 離線（仍可離線編譯匯出）';
+        pill.className = 'pill ' + (r.comfy_online ? 'ok' : 'err');
+        const sel = document.getElementById('lora-name');
+        const prev = sel.value;
+        sel.innerHTML = '<option value="">（不掛載）</option>' + (r.loras || []).map(l => {
+          const esc = escapeHtml(l);
+          return `<option value="${esc}">${esc}</option>`;
+        }).join('');
+        if (prev) sel.value = prev;
 
-      const cnSel = document.getElementById('h3-cn-patch');
-      const prevCn = cnSel.value || DEFAULT_H3_CN_PATCH;
-      const patches = Array.from(new Set([DEFAULT_H3_CN_PATCH, ...(r.model_patches || [])]));
-      cnSel.innerHTML = patches.map(p => `<option value="${p}">${p}</option>`).join('');
-      cnSel.value = patches.includes(prevCn) ? prevCn : DEFAULT_H3_CN_PATCH;
+        const cnSel = document.getElementById('h3-cn-patch');
+        const prevCn = cnSel.value || DEFAULT_H3_CN_PATCH;
+        const downloaded = new Set(r.model_patches || []);
+        const patches = Array.from(new Set([DEFAULT_H3_CN_PATCH, ...(r.model_patches || [])]));
+        cnSel.innerHTML = patches.map(p => {
+          const label = (p === DEFAULT_H3_CN_PATCH && !downloaded.has(p))
+            ? `${p}（尚未下載）`
+            : p;
+          return `<option value="${escapeHtml(p)}">${escapeHtml(label)}</option>`;
+        }).join('');
+        cnSel.value = patches.includes(prevCn) ? prevCn : DEFAULT_H3_CN_PATCH;
+      } catch (err) {
+        const pill = document.getElementById('status-pill');
+        pill.textContent = '○ 控制台暫時無法連線';
+        pill.className = 'pill err';
+      }
     }
 
-    async function refreshAssets() {
-      const r = await fetch('/api/assets').then(x => x.json());
-      cachedAssets = r.assets || [];
+    function renderTray() {
       const tray = document.getElementById('tray');
       if (!cachedAssets.length) {
         tray.innerHTML = '<span class="muted">尚無素材，上傳圖片或白模 .mp4 後點選即可用 @圖片1 / @影片1 標記。</span>';
@@ -375,20 +417,38 @@
       const byId = Object.fromEntries(cachedAssets.map(a => [a.id, a]));
       const selImgs = selectedAssets.filter(id => !isVideoAsset(byId[id]));
       const selVids = selectedAssets.filter(id => isVideoAsset(byId[id]));
+      const h3CnOn = isH3ControlNetActive();
 
       tray.innerHTML = cachedAssets.map(a => {
         const isVid = isVideoAsset(a);
         const selIdx = isVid ? selVids.indexOf(a.id) : selImgs.indexOf(a.id);
         const selected = selIdx >= 0;
-        const badge = selected ? (isVid ? `🎬影${selIdx + 1} ` : `🖼️圖${selIdx + 1} `) : (isVid ? '🎬 ' : '');
+        const badge = selected
+          ? (isVid ? (h3CnOn && selIdx === 0 ? '🎛️控制 ' : `🎬影${selIdx + 1} `) : `🖼️圖${selIdx + 1} `)
+          : (isVid ? '🎬 ' : '');
+        const safeUrl = escapeHtml(a.url);
+        const safeName = escapeHtml(a.name);
+        const safeId = escapeHtml(a.id);
         const thumb = isVid
-          ? `<video src="${a.url}" muted playsinline preload="metadata"></video>`
-          : `<img src="${a.url}" alt="${a.name}" />`;
-        return `<div class="asset ${selected ? 'selected' : ''}" onclick="toggleAsset('${a.id}')">
+          ? `<video src="${safeUrl}" muted playsinline preload="metadata"></video>`
+          : `<img src="${safeUrl}" alt="${safeName}" />`;
+        return `<div class="asset ${selected ? 'selected' : ''}" onclick="toggleAsset('${safeId}')">
           ${thumb}
-          <div>${badge}${a.name.slice(0, 12)}</div>
+          <div title="${safeName}">${badge}${escapeHtml((a.name || '').slice(0, 12))}</div>
         </div>`;
       }).join('');
+    }
+
+    async function refreshAssets() {
+      try {
+        const resp = await fetch('/api/assets');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const r = await resp.json();
+        cachedAssets = r.assets || [];
+        renderTray();
+      } catch (err) {
+        console.warn('refreshAssets failed:', err);
+      }
     }
 
     function toggleAsset(id) {
@@ -399,89 +459,132 @@
         const byId = Object.fromEntries(cachedAssets.map(a => [a.id, a]));
         const asset = byId[id];
         const isVid = isVideoAsset(asset);
-        const sameTypeCount = selectedAssets.filter(aid => isVideoAsset(byId[aid]) === isVid).length;
-        const p = document.getElementById('prompt');
-        const tag = isVid ? `@影片${sameTypeCount}` : `@圖片${sameTypeCount}`;
-        if (!p.value.includes(tag)) p.value = `${tag} ` + p.value;
+        const skipVideoTag = isVid && isH3ControlNetActive();
+        if (!skipVideoTag) {
+          const sameTypeCount = selectedAssets.filter(aid => isVideoAsset(byId[aid]) === isVid).length;
+          const p = document.getElementById('prompt');
+          const tag = isVid ? `@影片${sameTypeCount}` : `@圖片${sameTypeCount}`;
+          if (!p.value.includes(tag)) {
+            p.value = `${tag} ` + p.value;
+            if (isVid && sameTypeCount === 1) autoPrependedVideoTag = true;
+          }
+        }
       }
-      refreshAssets();
+      renderTray();
     }
 
     async function uploadAsset() {
       const inp = document.getElementById('file-input');
+      const msg = document.getElementById('compile-msg');
       if (!inp.files || !inp.files[0]) return;
       const file = inp.files[0];
-      const reader = new FileReader();
-      reader.onload = async () => {
-        await fetch('/api/assets', {
+      try {
+        msg.textContent = `⬆️ 上傳中：${file.name}...`;
+        const resp = await fetch('/api/assets/upload?filename=' + encodeURIComponent(file.name), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filename: file.name, data_base64: reader.result })
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: file
         });
+        let data = {};
+        try { data = await resp.json(); } catch (_) {}
+        if (!resp.ok) {
+          msg.textContent = '❌ 上傳失敗：' + (data.error || `HTTP ${resp.status}`);
+          return;
+        }
         inp.value = '';
-        refreshAssets();
-      };
-      reader.readAsDataURL(file);
+        msg.textContent = `✅ 已上傳素材：${data.name || file.name}`;
+        await refreshAssets();
+      } catch (err) {
+        msg.textContent = '❌ 上傳錯誤：' + (err && err.message ? err.message : String(err));
+      }
     }
 
     async function compilePreview() {
       const msg = document.getElementById('compile-msg');
-      const r = await fetch('/api/compile', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spec: buildSpec(), tray_ids: selectedAssets })
-      }).then(x => x.json());
-      if (r.error) { msg.textContent = '❌ 編譯錯誤：' + r.error; return; }
-      msg.textContent = `✅ 編譯成功：${r.meta.node_count} 個節點 | 積木：[${(r.meta.applied_blocks || []).join(', ') || '無'}]`;
-      const blob = new Blob([JSON.stringify(r.ui_workflow, null, 2)], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `${r.meta.adapter}_modular_ui.json`;
-      a.click();
+      try {
+        const resp = await fetch('/api/compile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ spec: buildSpec(), tray_ids: selectedAssets })
+        });
+        const r = await resp.json();
+        if (!resp.ok || r.error) { msg.textContent = '❌ 編譯錯誤：' + (r.error || `HTTP ${resp.status}`); return; }
+        msg.textContent = `✅ 編譯成功：${r.meta.node_count} 個節點 | 積木：[${(r.meta.applied_blocks || []).join(', ') || '無'}]`;
+        const blob = new Blob([JSON.stringify(r.ui_workflow, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `${r.meta.adapter}_modular_ui.json`;
+        a.click();
+      } catch (err) {
+        msg.textContent = '❌ 編譯請求失敗：' + (err && err.message ? err.message : String(err));
+      }
     }
 
     async function submitJob() {
-      const r = await fetch('/api/jobs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          spec: buildSpec(),
-          tray_ids: selectedAssets,
-          free_after: document.getElementById('mod-free').checked
-        })
-      }).then(x => x.json());
-      document.getElementById('compile-msg').textContent = r.error ? '❌ ' + r.error : `✅ 已排入佇列：${r.id}`;
-      refreshJobs();
+      const msg = document.getElementById('compile-msg');
+      try {
+        const resp = await fetch('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            spec: buildSpec(),
+            tray_ids: selectedAssets,
+            free_after: document.getElementById('mod-free').checked
+          })
+        });
+        const r = await resp.json();
+        msg.textContent = (!resp.ok || r.error) ? '❌ ' + (r.error || `HTTP ${resp.status}`) : `✅ 已排入佇列：${r.id}`;
+        refreshJobs();
+      } catch (err) {
+        msg.textContent = '❌ 送出任務失敗：' + (err && err.message ? err.message : String(err));
+      }
     }
 
     async function freeVram() {
-      const r = await fetch('/api/free', { method: 'POST', body: '{}' }).then(x => x.json());
-      document.getElementById('compile-msg').textContent = r.error ? '❌ ' + r.error : '🧹 已通知 ComfyUI 卸載模型釋放 VRAM';
+      const msg = document.getElementById('compile-msg');
+      try {
+        const resp = await fetch('/api/free', { method: 'POST', body: '{}' });
+        const r = await resp.json();
+        msg.textContent = (!resp.ok || r.error) ? '❌ ' + (r.error || `HTTP ${resp.status}`) : '🧹 已通知 ComfyUI 卸載模型釋放 VRAM';
+      } catch (err) {
+        msg.textContent = '❌ 釋放顯存失敗：' + (err && err.message ? err.message : String(err));
+      }
     }
 
     async function refreshJobs() {
-      const r = await fetch('/api/jobs').then(x => x.json());
-      const box = document.getElementById('jobs');
-      const jobs = r.jobs || [];
-      if (!jobs.length) { box.innerHTML = '<span class="muted">尚無生成紀錄</span>'; return; }
-      box.innerHTML = jobs.slice(0, 12).map(j => {
-        const prog = j.progress || {};
-        const pct = j.status === 'done' ? 100 : (prog.progress_pct || (j.status === 'running' ? 15 : 0));
-        const sub = j.status === 'running' && prog.stage
-          ? `${prog.stage} ${prog.step || 0}/${prog.max_steps || '?'} | 預估剩餘 ~${prog.eta_sec || '?'}s`
-          : (j.status === 'done' ? `完成（${j.elapsed_sec || 0}s｜seed ${j.seed ?? '-'}）` : (j.error || j.status));
-        const media = (j.outputs || []).map(o => o.is_video
-          ? `<video controls src="${o.url}"></video>`
-          : `<a href="${o.url}" target="_blank"><img src="${o.url}" /></a>`
-        ).join('');
-        const uiLink = j.ui_workflow_url ? `<a href="${j.ui_workflow_url}" download style="color:#818cf8">下載 UI JSON</a>` : '';
-        return `<div class="job">
-          <div class="job-top"><strong>${j.adapter}</strong><span class="muted">${sub} ${uiLink}</span></div>
-          <div class="bar"><div style="width:${pct}%"></div></div>
-          <div class="muted">${(j.prompt || '').slice(0, 110)}</div>
-          ${media ? `<div class="gallery">${media}</div>` : ''}
-        </div>`;
-      }).join('');
+      try {
+        const resp = await fetch('/api/jobs');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const r = await resp.json();
+        const box = document.getElementById('jobs');
+        const jobs = r.jobs || [];
+        if (!jobs.length) { box.innerHTML = '<span class="muted">尚無生成紀錄</span>'; return; }
+        box.innerHTML = jobs.slice(0, 12).map(j => {
+          const prog = j.progress || {};
+          const rawPct = j.status === 'done' ? 100 : (prog.progress_pct || (j.status === 'running' ? 15 : 0));
+          const pct = Math.max(0, Math.min(100, Number(rawPct) || 0));
+          const sub = j.status === 'running' && prog.stage
+            ? `${prog.stage} ${prog.step || 0}/${prog.max_steps || '?'} | 預估剩餘 ~${prog.eta_sec || '?'}s`
+            : (j.status === 'done' ? `完成（${j.elapsed_sec || 0}s｜seed ${j.seed ?? '-'}）` : (j.error || j.status));
+          const media = (j.outputs || []).map(o => {
+            const safeUrl = escapeHtml(o.url);
+            return o.is_video
+              ? `<video controls src="${safeUrl}"></video>`
+              : `<a href="${safeUrl}" target="_blank"><img src="${safeUrl}" /></a>`;
+          }).join('');
+          const uiLink = j.ui_workflow_url
+            ? `<a href="${escapeHtml(j.ui_workflow_url)}" download style="color:#818cf8">下載 UI JSON</a>`
+            : '';
+          return `<div class="job">
+            <div class="job-top"><strong>${escapeHtml(j.adapter)}</strong><span class="muted">${escapeHtml(sub)} ${uiLink}</span></div>
+            <div class="bar"><div style="width:${pct}%"></div></div>
+            <div class="muted">${escapeHtml((j.prompt || '').slice(0, 110))}</div>
+            ${media ? `<div class="gallery">${media}</div>` : ''}
+          </div>`;
+        }).join('');
+      } catch (err) {
+        console.warn('refreshJobs failed:', err);
+      }
     }
 
     syncAdapterUI();

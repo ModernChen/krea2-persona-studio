@@ -112,26 +112,47 @@ def _cmd_free(args: argparse.Namespace) -> int:
     return 0
 
 
-def _maybe_upload_path(client: ComfyClient, raw_ref: Any, base_dir: Path) -> Optional[str]:
+def _maybe_upload_path(
+    client: ComfyClient,
+    raw_ref: Any,
+    base_dir: Path,
+    *,
+    kind: str = "image",
+) -> Optional[str]:
     if not raw_ref or not isinstance(raw_ref, str):
         return None
     candidate = Path(raw_ref)
     if not candidate.is_absolute():
         candidate = base_dir / candidate
     if candidate.is_file():
-        uploaded_name = client.upload_image(candidate)
+        if kind == "video":
+            uploaded_name = client.upload_video(candidate)
+        else:
+            uploaded_name = client.upload_image(candidate)
         print(f"[UPLOAD] {candidate.name} -> {uploaded_name}")
         return uploaded_name
     return None
 
 
 def _upload_local_inputs(client: ComfyClient, spec: Dict[str, Any], base_dir: Path) -> None:
-    """If inputs or module configs point to local image files, upload them to ComfyUI first."""
+    """If inputs or module configs point to local image/video files, upload them to ComfyUI first."""
     inputs = spec.get("inputs") or {}
     for item in inputs.get("images") or []:
         if not isinstance(item, dict):
             continue
         uploaded = _maybe_upload_path(client, item.get("local_path") or item.get("comfy_name"), base_dir)
+        if uploaded:
+            item["comfy_name"] = uploaded
+
+    for item in inputs.get("videos") or []:
+        if not isinstance(item, dict):
+            continue
+        uploaded = _maybe_upload_path(
+            client,
+            item.get("local_path") or item.get("comfy_name"),
+            base_dir,
+            kind="video",
+        )
         if uploaded:
             item["comfy_name"] = uploaded
 
@@ -158,6 +179,18 @@ def _upload_local_inputs(client: ComfyClient, spec: Dict[str, Any], base_dir: Pa
                 else:
                     updated_imgs.append(entry)
             mod_cfg["images"] = updated_imgs
+
+    h3_cn_cfg = modules.get("h3_fun_controlnet")
+    if isinstance(h3_cn_cfg, dict) and h3_cn_cfg.get("enabled", False):
+        for vid_key in ("control_video", "source_video"):
+            if isinstance(h3_cn_cfg.get(vid_key), str):
+                uploaded = _maybe_upload_path(client, h3_cn_cfg[vid_key], base_dir, kind="video")
+                if uploaded:
+                    h3_cn_cfg[vid_key] = uploaded
+        if isinstance(h3_cn_cfg.get("mask_image"), str):
+            uploaded = _maybe_upload_path(client, h3_cn_cfg["mask_image"], base_dir, kind="image")
+            if uploaded:
+                h3_cn_cfg["mask_image"] = uploaded
 
 
 def _cmd_run(args: argparse.Namespace) -> int:

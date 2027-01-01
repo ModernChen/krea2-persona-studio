@@ -351,7 +351,8 @@ class MiniMaxH3Adapter:
                     video=ref(vid_id, 0),
                 )
                 graph.set_input(N_ENC, f"ref_videos.ref_video_{idx}", ref(comp_id, 0))
-                if item.get("use_audio", True):
+                default_use_audio = item.get("role") != "clay"
+                if item.get("use_audio", default_use_audio):
                     graph.set_input(N_ENC, f"ref_video_audios.ref_video_audio_{idx}", ref(comp_id, 1))
 
             for idx, item in enumerate(ref_auds):
@@ -469,6 +470,12 @@ class MiniMaxH3Adapter:
         )
 
         if use_selflift:
+            highres_tiling = bool(sampler_cfg.get("highres_tiling", False))
+            if highres_tiling and bool(((spec.get("modules") or {}).get("h3_fun_controlnet") or {}).get("enabled", False)):
+                raise ValueError(
+                    "SelfLiftH3Sampler 'highres_tiling=True' is incompatible with 'h3_fun_controlnet' "
+                    "(upstream comfyui-SelfLift does not support highres_tiling with ControlNet)."
+                )
             fast_mode = bool(sampler_cfg.get("fast_mode", True))
             def_total, def_low = profile.get("steps_fast", (8, 4)) if fast_mode else profile.get("steps_normal", (12, 6))
             steps = int(sampler_cfg.get("steps") or def_total)
@@ -513,7 +520,7 @@ class MiniMaxH3Adapter:
                 w_min=0.5,
                 w_max=1.0,
                 upscaler_model=str(sampler_cfg.get("upscaler_model") or H3_BASE_MODELS["latent_upscaler"]),
-                highres_tiling=bool(sampler_cfg.get("highres_tiling", False)),
+                highres_tiling=highres_tiling,
                 upscaler_unload=True,
             )
             ctx.meta["steps"] = steps

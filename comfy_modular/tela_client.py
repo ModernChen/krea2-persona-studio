@@ -168,6 +168,7 @@ def build_tela_render_command(
     control_strength: float = 1.0,
     control_start: float = 0.0,
     control_end: float = 0.8,
+    audio: str = "",
     models_dir: str = "",
     vram_budget: str = "",
     spark: bool = True,
@@ -237,6 +238,10 @@ def build_tela_render_command(
     if cn_name and cn_video:
         cn_spec = cn_name if ":" in cn_name else f"{cn_name}:{control_strength:g}:{control_start:g}:{control_end:g}"
         cmd.extend(["--controlnet", cn_spec, "--control", cn_video])
+
+    audio_clean = str(audio or "").strip()
+    if audio_clean and audio_clean.lower() not in ("auto", "default"):
+        cmd.extend(["--audio", audio_clean])
 
     # Default Pika Ref2VA LoRA for 4-bit/NVFP4 checkpoints when using reference images
     eff_lora = (lora or "").strip()
