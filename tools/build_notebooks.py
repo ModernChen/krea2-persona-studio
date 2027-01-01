@@ -788,6 +788,7 @@ else:
         _code(
             """#@title ③ 啟動無頭 ComfyUI 引擎（80GB 卡自動啟用 --highvram ＋ 輸出直寫 Drive）
 SAVE_TO_DRIVE = True  #@param {type:"boolean"}
+DISABLE_COMFY_COMPILER = False  #@param {type:"boolean"}
 
 import os, subprocess, sys, time, torch, urllib.request
 from pathlib import Path
@@ -817,6 +818,11 @@ if 'comfy_proc' in globals() and comfy_proc.poll() is None:
     comfy_proc.terminate()
     comfy_proc.wait()
 
+# 啟用 H3 ControlNet 時自動附加 --disable-comfy-compiler，避開 ComfyUI 0.35 首步原生中止（#16230）
+extra_flags = list(GPU_TIER['comfy_vram_flags'])
+if DISABLE_COMFY_COMPILER or bool(globals().get('INSTALL_H3_CONTROLNET', False)):
+    extra_flags.append('--disable-comfy-compiler')
+
 launch_cmd = [
     sys.executable, 'main.py',
     '--listen', '127.0.0.1',
@@ -824,9 +830,9 @@ launch_cmd = [
     '--output-directory', str(OUTPUT_ROOT),
     '--enable-cors-header',
     '--enable-compress-response-body',
-    *GPU_TIER['comfy_vram_flags'],
+    *extra_flags,
 ]
-print('⚙️ ComfyUI 啟動旗標：', GPU_TIER['comfy_vram_flags'] or ['(標準顯存管理)'])
+print('⚙️ ComfyUI 啟動旗標：', extra_flags or ['(標準顯存管理)'])
 
 comfy_log = open('/content/comfyui.log', 'w', encoding='utf-8')
 comfy_proc = subprocess.Popen(
@@ -872,7 +878,7 @@ SEED = -1  #@param {type:"integer"}
 #@markdown ### 🛡️ 高階卡防燒點數開關：跑完存檔後 5 秒自動釋放 Colab GPU 停止計費
 AUTO_DISCONNECT_WHEN_DONE = False  #@param {type:"boolean"}
 
-import os, sys, time, torch
+import os, subprocess, sys, time, torch
 from pathlib import Path
 from IPython.display import Image as _IPyImage, Video as _IPyVideo, display
 
@@ -890,6 +896,7 @@ from comfy_modular import (
     resolve_video_quality,
     run_tela_render_cli,
 )
+from comfy_modular.adapters.minimax_h3 import check_h3_profile_files
 
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 24.0
 gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'GPU'
@@ -902,12 +909,43 @@ video_mp, use_fast_mode = resolve_video_quality(
 )
 # 切到 Tela 後端時，階段 1 完成必釋放 ComfyUI VRAM 避免兩套引擎互搶顯存
 free_between = True if RESOLVED_H3_BACKEND == 'tela' else bool(tier['free_between_stages'])
+COMFY = Path('/content/ComfyUI')
+
+# --- 階段 1 執行前的前置驗證（避免白跑 Krea 2 浪費 GPU 點數）---
+# 注意：MiniMax H3 影格數依 17n+5 對齊（5s=124f / 8s=192f @ 24fps），白模參考片建議匯出 8s/192f 或 17n+5 格數。
+use_h3_controlnet = CLAY_CONTROL_MODE in ('controlnet_direct', 'controlnet_canny')
 clay_video_file = Path(CLAY_VIDEO_PATH.strip()) if CLAY_VIDEO_PATH.strip() else None
 if CLAY_CONTROL_MODE != 'off' and (clay_video_file is None or not clay_video_file.is_file()):
     raise FileNotFoundError(f'已選擇 CLAY_CONTROL_MODE={CLAY_CONTROL_MODE}，但找不到白模影片：{CLAY_VIDEO_PATH!r}')
+
+if use_h3_controlnet:
+    cn_patch_path = COMFY / 'models' / 'model_patches' / TELA_FUN_CONTROLNET_SPEC['filename']
+    if not cn_patch_path.is_file():
+        raise FileNotFoundError(
+            f'找不到 H3 Fun ControlNet 權重檔：{cn_patch_path}。'
+            '請回到 Cell 1 勾選 INSTALL_H3_CONTROLNET = True 並重跑 Cell 2 下載模型。'
+        )
+
+if RESOLVED_H3_BACKEND == 'tela':
+    if use_h3_controlnet and RESOLVED_TELA_QUANT != 'int8':
+        raise RuntimeError(
+            f'Tela H3 ControlNet 必須搭配 INT8 DiT（目前 RESOLVED_TELA_QUANT={RESOLVED_TELA_QUANT!r}）。'
+            '請回到 Cell 1 勾選 INSTALL_H3_CONTROLNET = True 並重跑 Cell 1–2（將自動切換 INT8 並下載權重）。'
+        )
+else:
+    missing_h3_files = check_h3_profile_files(
+        COMFY / 'models',
+        RESOLVED_H3_PROFILE,
+        include_controlnet=use_h3_controlnet,
+    )
+    if missing_h3_files:
+        raise FileNotFoundError(
+            f'ComfyUI H3 ({RESOLVED_H3_PROFILE}) 缺少必要模型檔：{missing_h3_files}。'
+            '請確認 Cell 1 的 H3_BACKEND / H3_PROFILE / INSTALL_H3_CONTROLNET 設定後重跑 Cell 2。'
+        )
+
 print(f"🎯 GPU 分級：{tier['label']} | H3 後端：{RESOLVED_H3_BACKEND} | 解析度：{video_mp} MP | 白模模式：{CLAY_CONTROL_MODE} | 階段釋放顯存={free_between}")
 
-COMFY = Path('/content/ComfyUI')
 compiler = create_default_compiler()
 client = ComfyClient('http://127.0.0.1:8188', stats_path=DATA / 'stats.json', enable_ws=True)
 
@@ -932,7 +970,7 @@ try:
     display(_IPyImage(filename=str(portrait_file), width=480))
 
     resolved_prompt = VIDEO_PROMPT.replace('\\\\n', '\\n')
-    if RESOLVED_H3_BACKEND == 'tela' and CLAY_CONTROL_MODE != 'controlnet_canny':
+    if RESOLVED_H3_BACKEND == 'tela':
         tela_size = resolve_tela_size_from_mp(video_mp, '16:9')
         tela_steps = 6 if use_fast_mode else 8
         pk_file = ''
@@ -941,11 +979,27 @@ try:
             pk = PLATO_KEY_PRESETS[RESOLVED_PLATO_KEY]
             pk_file = pk['key_filename']
             te_file = pk['encoder_filename']
-        out_mp4 = DATA / 'stage2_videos' / f'tela_h3_{int(time.time())}.mp4'
+        stage2_dir = DATA / 'stage2_videos'
+        stage2_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = stage2_dir / f'tela_h3_{int(time.time())}.mp4'
         tela_ref_videos = [clay_video_file] if (clay_video_file and CLAY_CONTROL_MODE == 'ref_video') else []
-        tela_cn = TELA_FUN_CONTROLNET_SPEC['filename'] if (clay_video_file and CLAY_CONTROL_MODE == 'controlnet_direct') else ''
-        tela_cn_vid = clay_video_file if tela_cn else ''
-        print(f'⚡ 階段 2/2：Tela 裸機引擎 ({RESOLVED_TELA_QUANT}, plato={RESOLVED_PLATO_KEY}, {tela_size}, {tela_steps} steps) 生成 {SECONDS} 秒影音短片...')
+        tela_audio = 'generate' if CLAY_CONTROL_MODE == 'ref_video' else ''
+        tela_cn = TELA_FUN_CONTROLNET_SPEC['filename'] if (clay_video_file and use_h3_controlnet) else ''
+        if tela_cn and clay_video_file and CLAY_CONTROL_MODE == 'controlnet_canny':
+            canny_mp4 = stage2_dir / f'canny_{clay_video_file.stem}.mp4'
+            print(f'🔪 使用 ffmpeg 萃取 Canny 邊緣線稿：{clay_video_file.name} -> {canny_mp4.name}')
+            subprocess.run(
+                [
+                    'ffmpeg', '-y', '-i', str(clay_video_file),
+                    '-vf', 'edgedetect=low=0.15:high=0.45:mode=wires,format=yuv420p',
+                    '-c:v', 'libx264', '-an', str(canny_mp4),
+                ],
+                check=True,
+            )
+            tela_cn_vid = canny_mp4
+        else:
+            tela_cn_vid = clay_video_file if tela_cn else ''
+        print(f'⚡ 階段 2/2：Tela 裸機引擎 ({RESOLVED_TELA_QUANT}, plato={RESOLVED_PLATO_KEY}, {tela_size}, {tela_steps} steps, clay={CLAY_CONTROL_MODE}) 生成 {SECONDS} 秒影音短片...')
         t0 = time.time()
         rendered = run_tela_render_cli(
             prompt=resolved_prompt,
@@ -953,6 +1007,7 @@ try:
             tela_bin=TELA_BIN,
             ref_images=[portrait_file],
             ref_videos=tela_ref_videos,
+            audio=tela_audio,
             seconds=float(SECONDS),
             size=tela_size,
             quant=RESOLVED_TELA_QUANT,
@@ -1053,6 +1108,11 @@ studio_backend = StudioBackend(
 studio_httpd = make_http_server(studio_backend, host='127.0.0.1', port=int(WEB_PORT))
 threading.Thread(target=studio_httpd.serve_forever, daemon=True, name='modular-web-console').start()
 print(f'🌐 Modular ComfyUI Web Console 已啟動（127.0.0.1:{WEB_PORT}）')
+if globals().get('RESOLVED_H3_BACKEND') == 'tela':
+    print(
+        "ℹ️ 注意：目前 Cell 1 的 H3 後端為 Tela，而 Web 控制台底層是驅動 ComfyUI（Krea 2 / P-H3 生圖不受影響）。"
+        "若要在 Web 控制台內執行 MiniMax H3 影片任務，請回到 Cell 1 設定 H3_BACKEND='comfyui' 並重跑 Cell 1–3。"
+    )
 
 if ENABLE_DRIVE_AGENT:
     from pipeline.agent_worker import DriveAgentWorker

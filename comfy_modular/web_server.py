@@ -36,6 +36,13 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 MENTION_RE = re.compile(r"@(圖片|图片|Image)\s?(\d+)", re.IGNORECASE)
 VIDEO_MENTION_RE = re.compile(r"@(影片|视频|Video)\s?(\d+)", re.IGNORECASE)
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
+MAX_JSON_BODY_BYTES = 64 * 1024 * 1024
+MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+STREAM_CHUNK_BYTES = 1024 * 1024
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body or upload exceeds configured size limits."""
 
 
 def is_video_filename(filename: str) -> bool:
@@ -224,20 +231,14 @@ class StudioBackend:
                 a["media_type"] = "video" if is_video_asset(a) else "image"
         return assets
 
-    def add_asset(self, filename: str, raw_bytes: bytes) -> Dict[str, Any]:
-        clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(filename).name) or "upload.png"
-        asset_id = uuid.uuid4().hex[:10]
-        stored_name = f"{asset_id}_{clean_name}"
-        dest = self.library_dir / stored_name
-        dest.write_bytes(raw_bytes)
+    def _register_asset(self, asset_id: str, clean_name: str, stored_name: str, size: int) -> Dict[str, Any]:
         media_type = "video" if is_video_filename(clean_name) else "image"
-
         item = {
             "id": asset_id,
             "name": clean_name,
             "file": stored_name,
             "media_type": media_type,
-            "size": len(raw_bytes),
+            "size": size,
             "created": time.time(),
             "url": f"/files/library/{stored_name}",
         }
@@ -246,6 +247,53 @@ class StudioBackend:
             assets.insert(0, item)
             self._write_json(self.assets_path, assets)
         return item
+
+    def add_asset(self, filename: str, raw_bytes: bytes) -> Dict[str, Any]:
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise PayloadTooLargeError(f"Upload exceeds limit of {MAX_UPLOAD_BYTES} bytes")
+        clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(filename).name) or "upload.png"
+        asset_id = uuid.uuid4().hex[:10]
+        stored_name = f"{asset_id}_{clean_name}"
+        dest = self.library_dir / stored_name
+        dest.write_bytes(raw_bytes)
+        return self._register_asset(asset_id, clean_name, stored_name, len(raw_bytes))
+
+    def add_asset_stream(
+        self,
+        filename: str,
+        rfile: Any,
+        length: int,
+        *,
+        max_bytes: int = MAX_UPLOAD_BYTES,
+        chunk_size: int = STREAM_CHUNK_BYTES,
+    ) -> Dict[str, Any]:
+        if length < 0:
+            raise ValueError("Invalid Content-Length")
+        if length > max_bytes:
+            raise PayloadTooLargeError(f"Upload exceeds limit of {max_bytes} bytes")
+        clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(filename).name) or "upload.png"
+        asset_id = uuid.uuid4().hex[:10]
+        stored_name = f"{asset_id}_{clean_name}"
+        dest = self.library_dir / stored_name
+
+        remaining = length
+        written = 0
+        try:
+            with dest.open("wb") as fh:
+                while remaining > 0:
+                    chunk = rfile.read(min(chunk_size, remaining))
+                    if not chunk:
+                        raise ValueError("Upload truncated before Content-Length bytes received")
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise PayloadTooLargeError(f"Upload exceeds limit of {max_bytes} bytes")
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+
+        return self._register_asset(asset_id, clean_name, stored_name, written)
 
     def delete_asset(self, asset_id: str) -> bool:
         with self._state_lock:
@@ -305,6 +353,7 @@ class StudioBackend:
         video_assets = [a for a in tray_assets if is_video_asset(a)]
 
         adapter = str(prepared.get("adapter") or "krea2_turbo")
+        task = str(prepared.get("task") or ("ref2va" if adapter == "minimax_h3" else "")).strip().lower()
         prompt_text = str(prepared.get("prompt") or "")
 
         if image_assets:
@@ -322,25 +371,65 @@ class StudioBackend:
                 resolved_imgs.append({"comfy_name": comfy_name, "role": "ref"})
             prepared.setdefault("inputs", {})["images"] = resolved_imgs
 
-        # Resolve H3 Fun ControlNet control_video from explicit asset ID or first selected video
-        cn_cfg = (prepared.get("modules") or {}).get("h3_fun_controlnet") or {}
+        # Resolve H3 Fun ControlNet assets (control_video, mask_image, source_video)
+        raw_cn_cfg = (prepared.get("modules") or {}).get("h3_fun_controlnet")
+        cn_cfg = raw_cn_cfg if isinstance(raw_cn_cfg, dict) else {}
         cn_enabled = bool(cn_cfg.get("enabled", False))
         cn_asset_id = str(cn_cfg.pop("control_video_asset_id", "") or "").strip()
+        mask_asset_id = str(cn_cfg.pop("mask_image_asset_id", "") or "").strip()
+        src_asset_id = str(cn_cfg.pop("source_video_asset_id", "") or "").strip()
+
         cn_asset: Optional[Dict[str, Any]] = None
         if cn_enabled:
-            if cn_asset_id and cn_asset_id in assets_by_id:
-                cn_asset = assets_by_id[cn_asset_id]
-            elif not str(cn_cfg.get("control_video") or "").strip() and video_assets:
-                cn_asset = video_assets[0]
+            if cn_asset_id:
+                cn_asset = assets_by_id.get(cn_asset_id)
+                if cn_asset is None:
+                    raise ValueError(f"Unknown control_video_asset_id: '{cn_asset_id}'")
+                if not is_video_asset(cn_asset):
+                    raise ValueError(
+                        f"control_video_asset_id '{cn_asset_id}' must reference a video asset, "
+                        f"got image '{cn_asset.get('name')}'."
+                    )
+            elif not str(cn_cfg.get("control_video") or "").strip():
+                fallback_vids = [v for v in video_assets if v["id"] != src_asset_id]
+                if fallback_vids:
+                    cn_asset = fallback_vids[0]
             if cn_asset is not None:
                 cn_cfg["control_video"] = self._resolve_asset_comfy_name(
                     cn_asset, upload_to_comfy=upload_to_comfy, upload_cache=upload_cache
                 )
 
+            if mask_asset_id:
+                mask_asset = assets_by_id.get(mask_asset_id)
+                if mask_asset is None:
+                    raise ValueError(f"Unknown mask_image_asset_id: '{mask_asset_id}'")
+                if is_video_asset(mask_asset):
+                    raise ValueError(
+                        f"mask_image_asset_id '{mask_asset_id}' must reference an image asset, "
+                        f"got video '{mask_asset.get('name')}'."
+                    )
+                cn_cfg["mask_image"] = self._resolve_asset_comfy_name(
+                    mask_asset, upload_to_comfy=upload_to_comfy, upload_cache=upload_cache
+                )
+
+            if src_asset_id:
+                src_asset = assets_by_id.get(src_asset_id)
+                if src_asset is None:
+                    raise ValueError(f"Unknown source_video_asset_id: '{src_asset_id}'")
+                if not is_video_asset(src_asset):
+                    raise ValueError(
+                        f"source_video_asset_id '{src_asset_id}' must reference a video asset, "
+                        f"got image '{src_asset.get('name')}'."
+                    )
+                cn_cfg["source_video"] = self._resolve_asset_comfy_name(
+                    src_asset, upload_to_comfy=upload_to_comfy, upload_cache=upload_cache
+                )
+
         # Resolve video tray assets -> inputs.videos (@影片N -> <Video N>).
+        # Only active for MiniMax H3 ref2va so Krea 2 / P-H3 prompts are never polluted.
         # When H3 Fun ControlNet is enabled, avoid double-feeding the control video into
         # Ref2VA unless the prompt explicitly references @影片N / @VideoN or use_as_ref_video=True.
-        if video_assets:
+        if video_assets and adapter == "minimax_h3" and task == "ref2va":
             has_video_mention = bool(VIDEO_MENTION_RE.search(prompt_text))
             use_as_ref = bool(cn_cfg.get("use_as_ref_video", False))
             if not cn_enabled or has_video_mention or use_as_ref:
@@ -401,6 +490,9 @@ class StudioBackend:
         free_after: bool = False,
         poll_interval: float = 1.0,
     ) -> Dict[str, Any]:
+        # Synchronous dry-run validation so invalid specs fail fast before queueing.
+        self.compile_spec(spec, tray_ids=tray_ids)
+
         job_id = f"job_{uuid.uuid4().hex[:10]}"
         job_record: Dict[str, Any] = {
             "id": job_id,
@@ -513,17 +605,91 @@ def make_http_server(
             if not path.is_file():
                 self._send_json({"error": "Not found"}, status=404)
                 return
+            file_size = path.stat().st_size
             mime, _ = mimetypes.guess_type(str(path))
-            raw = path.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", mime or "application/octet-stream")
-            self.send_header("Content-Length", str(len(raw)))
+            content_type = mime or "application/octet-stream"
+
+            start = 0
+            end = file_size - 1
+            status = 200
+            range_header = (self.headers.get("Range") or "").strip()
+
+            if range_header.startswith("bytes="):
+                range_spec = range_header[len("bytes=") :].strip()
+                if "," not in range_spec:
+                    m = re.fullmatch(r"(\d*)-(\d*)", range_spec)
+                    if not m or (not m.group(1) and not m.group(2)):
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    start_s, end_s = m.group(1), m.group(2)
+                    if file_size == 0:
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */0")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if start_s == "":
+                        suffix = int(end_s)
+                        if suffix <= 0:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{file_size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        start = max(0, file_size - suffix)
+                        end = file_size - 1
+                    else:
+                        start = int(start_s)
+                        end = min(int(end_s), file_size - 1) if end_s else file_size - 1
+                    if start < 0 or start >= file_size or end < start:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    status = 206
+
+            length = (end - start + 1) if file_size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Content-Length", str(length))
             self.end_headers()
-            self.wfile.write(raw)
+
+            if length <= 0:
+                return
+            try:
+                with path.open("rb") as fh:
+                    if start:
+                        fh.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = fh.read(min(STREAM_CHUNK_BYTES, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _read_json_body(self) -> Dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0:
+            raw_len = self.headers.get("Content-Length")
+            try:
+                length = int(raw_len or 0)
+            except ValueError as exc:
+                raise ValueError(f"Invalid Content-Length: {raw_len}") from exc
+            if length < 0:
+                raise ValueError(f"Invalid Content-Length: {length}")
+            if length > MAX_JSON_BODY_BYTES:
+                raise PayloadTooLargeError(
+                    f"JSON request body ({length} bytes) exceeds limit of {MAX_JSON_BODY_BYTES} bytes"
+                )
+            if length == 0:
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
 
@@ -566,6 +732,20 @@ def make_http_server(
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:
+                if path == "/api/assets/upload":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    filename = (qs.get("filename") or ["upload.png"])[0]
+                    raw_len = self.headers.get("Content-Length")
+                    if raw_len is None:
+                        raise ValueError("Content-Length header is required")
+                    try:
+                        length = int(raw_len)
+                    except ValueError as exc:
+                        raise ValueError(f"Invalid Content-Length: {raw_len}") from exc
+                    item = backend.add_asset_stream(filename, self.rfile, length)
+                    self._send_json(item, status=201)
+                    return
+
                 body = self._read_json_body()
                 if path == "/api/assets":
                     filename = str(body.get("filename") or "image.png")
@@ -595,6 +775,8 @@ def make_http_server(
                     self._send_json({"ok": True})
                     return
                 self._send_json({"error": f"Unknown route: {path}"}, status=404)
+            except PayloadTooLargeError as exc:
+                self._send_json({"error": str(exc)}, status=413)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
 

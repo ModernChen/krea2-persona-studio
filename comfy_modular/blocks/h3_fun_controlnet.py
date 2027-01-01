@@ -5,6 +5,9 @@ Uses ComfyUI 0.35+ built-in core nodes (zero extra custom nodes required):
   - `LoadVideo` + `GetVideoComponents` (decodes 24fps control video into IMAGE frames)
   - Optional built-in `Canny` preprocessor (extracts clean contours directly from
     raw 3D white/grey clay renders without requiring a separate Z-Depth pass)
+  - Optional `LoadImage` slot 1 (`MASK`, derived from the PNG alpha channel as
+    `1 - alpha`) for masked inpainting; opaque RGB black/white PNGs without an
+    alpha channel evaluate to an all-zero mask in ComfyUI
   - `MiniMaxH3FunControlNetApply` (injects structural control onto `ctx.model`)
 
 Ordering safety:
@@ -27,7 +30,14 @@ H3_FUN_CONTROLNET_HF_PATH = f"model_patches/{H3_FUN_CONTROLNET_DEFAULT_PATCH}"
 
 
 class H3FunControlNetBlock:
-    """Attaches a MiniMax H3 Fun ControlNet Union patch onto ctx.model."""
+    """Attaches a MiniMax H3 Fun ControlNet Union patch onto ctx.model.
+
+    Notes:
+      - Only compatible with ``adapter == "minimax_h3"``.
+      - ``mask_image`` is wired from ``LoadImage`` output slot 1 (alpha channel
+        ``MASK``). Provide an RGBA PNG whose transparency encodes the masked
+        region; opaque RGB grayscale PNGs produce an empty mask.
+    """
 
     name = "h3_fun_controlnet"
     stage = "pre_sampler"
@@ -40,6 +50,10 @@ class H3FunControlNetBlock:
         return bool(self._cfg(spec).get("enabled", False))
 
     def apply(self, graph: ComfyGraph, ctx: PipeContext, spec: Dict[str, Any]) -> None:
+        if ctx.meta.get("adapter") != "minimax_h3":
+            raise ValueError(
+                f"H3FunControlNetBlock only supports adapter 'minimax_h3', got '{ctx.meta.get('adapter')}'."
+            )
         if ctx.model is None or ctx.vae is None:
             raise ValueError("H3FunControlNetBlock requires ctx.model and ctx.vae (MiniMax H3).")
 
@@ -53,13 +67,33 @@ class H3FunControlNetBlock:
             raise ValueError("h3_fun_controlnet requires 'control_video' (or 'mask_image').")
 
         strength = float(cfg.get("strength", 1.0))
+        if strength < 0.0:
+            raise ValueError(f"h3_fun_controlnet 'strength' must be >= 0.0, got {strength}.")
+
         start_percent = float(cfg.get("start_percent", 0.0))
         # Releasing control around 0.8 (or 0.6-0.7 for smooth clay/depth maps)
         # lets final denoising steps synthesize natural skin/fabric micro-textures.
         end_percent = float(cfg.get("end_percent", 0.8))
+        if start_percent < 0.0 or end_percent > 1.0 or start_percent > end_percent:
+            raise ValueError(
+                "h3_fun_controlnet requires 0.0 <= start_percent <= end_percent <= 1.0, "
+                f"got start_percent={start_percent}, end_percent={end_percent}."
+            )
+
         preprocess = str(cfg.get("preprocess") or "none").strip().lower()
         if preprocess not in ("none", "canny"):
             raise ValueError(f"Unsupported h3_fun_controlnet preprocess '{preprocess}'. Expected 'none' or 'canny'.")
+
+        canny_low = 0.15
+        canny_high = 0.45
+        if preprocess == "canny":
+            canny_low = float(cfg.get("canny_low", 0.15))
+            canny_high = float(cfg.get("canny_high", 0.45))
+            if not (0.01 <= canny_low < canny_high <= 0.99):
+                raise ValueError(
+                    "h3_fun_controlnet requires 0.01 <= canny_low < canny_high <= 0.99 "
+                    f"when preprocess='canny', got canny_low={canny_low}, canny_high={canny_high}."
+                )
 
         patch_id = graph.add(
             "h3_ctrl_patch",
@@ -102,8 +136,8 @@ class H3FunControlNetBlock:
                     title="Extract Clay/Structure Canny Edges",
                     group="Control & Reference",
                     image=frames_ref,
-                    low_threshold=float(cfg.get("canny_low", 0.15)),
-                    high_threshold=float(cfg.get("canny_high", 0.45)),
+                    low_threshold=canny_low,
+                    high_threshold=canny_high,
                 )
                 frames_ref = ref(canny_id, 0)
 
