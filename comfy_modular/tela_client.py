@@ -404,19 +404,43 @@ def run_tela_render_cli(
     prompt: str,
     out_path: str | Path,
     env_extra: Optional[Dict[str, str]] = None,
+    stream_output: bool = True,
     **kwargs: Any,
 ) -> Path:
     """Execute `tela render` directly as a subprocess and verify the output file exists."""
-    cmd = build_tela_render_command(prompt=prompt, out_path=out_path, **kwargs)
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = build_tela_render_command(prompt=prompt, out_path=dest, **kwargs)
     env = os.environ.copy()
     env.setdefault("TELA_OVERWRITE", "1")
     if env_extra:
         env.update(env_extra)
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[-1500:]
-        raise TelaError(f"tela render 失敗 (exit {proc.returncode}):\n{detail}")
-    dest = Path(out_path)
+
+    if not stream_output:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        rc = proc.returncode
+        tail = (proc.stderr or proc.stdout or "").strip()[-1500:]
+    else:
+        tail_lines: List[str] = []
+        with subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                tail_lines.append(line)
+                if len(tail_lines) > 80:
+                    tail_lines.pop(0)
+            rc = proc.wait()
+        tail = "".join(tail_lines).strip()[-1500:]
+
+    if rc != 0:
+        raise TelaError(f"tela render 失敗 (exit {rc}):\n{tail}")
     if not dest.is_file():
         raise TelaError(f"tela render 結束但找不到輸出檔：{dest}")
     return dest
