@@ -1279,6 +1279,7 @@ def sync_hf_token_to_colab(
     hf_token: str = "",
     *,
     storage: Optional[DriveStorage] = None,
+    remote_chmod: bool = True,
 ) -> bool:
     """Securely upload HF_TOKEN into `/content/.hf_token` without logging it in CLI history."""
     token = resolve_hf_token(hf_token, storage=storage)
@@ -1290,12 +1291,13 @@ def sync_hf_token_to_colab(
     try:
         os.chmod(tmp_path, 0o600)
         run_colab(["upload", "-s", session, tmp_path, "/content/.hf_token"], check=True, timeout=60)
-        colab_exec_python(
-            session,
-            "import os; os.chmod('/content/.hf_token', 0o600)",
-            timeout=30,
-            wall_timeout=45,
-        )
+        if remote_chmod:
+            colab_exec_python(
+                session,
+                "import os; os.chmod('/content/.hf_token', 0o600)",
+                timeout=60,
+                wall_timeout=90,
+            )
         return True
     finally:
         if os.path.exists(tmp_path):
@@ -1313,7 +1315,7 @@ def bootstrap_colab_env(
 ) -> Dict[str, Any]:
     """Idempotently sync krea2-persona-studio, install inference deps, and log into Hugging Face."""
     branch = (repo_branch or os.environ.get("KREA2_REPO_BRANCH") or "main").strip()
-    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage)
+    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage, remote_chmod=False)
     code = f"""
 import importlib.util, json, os, subprocess, sys
 
@@ -1927,7 +1929,7 @@ def bootstrap_tela_env(
 ) -> Dict[str, Any]:
     """Install single-binary sfumato-ai/tela + H3/Plato Key weights on Colab L4/G4 (zero ComfyUI)."""
     branch = (repo_branch or os.environ.get("KREA2_REPO_BRANCH") or "main").strip()
-    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage)
+    has_token = sync_hf_token_to_colab(session, hf_token=hf_token, storage=storage, remote_chmod=False)
     code = f"""
 import importlib.util, json, os, shutil, subprocess, sys
 from pathlib import Path
@@ -1935,6 +1937,7 @@ from pathlib import Path
 os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 hf_auth = False
 if os.path.isfile("/content/.hf_token"):
+    os.chmod("/content/.hf_token", 0o600)
     tok = open("/content/.hf_token", "r", encoding="utf-8").read().strip()
     if tok:
         os.environ["HF_TOKEN"] = tok
